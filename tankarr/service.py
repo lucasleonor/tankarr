@@ -956,8 +956,15 @@ class TankarrService:
         staged_cbz: Path,
         archive_sha256: str,
         content_sha256: str,
+        *,
+        replace: bool = False,
     ) -> dict[str, Any]:
-        """Publish one verified external book into an existing Tankarr series."""
+        """Publish one verified external book into an existing Tankarr series.
+
+        ``replace=True`` is the operator's explicit choice to overwrite the
+        book already owning this slot: the old file is retired to the service
+        recycle bin with a receipt, never deleted outright (R12).
+        """
 
         async with self._mutation_lock:
             # Keep staging and the mutation lock alive if the request closes
@@ -969,6 +976,7 @@ class TankarrService:
                 staged_cbz,
                 archive_sha256,
                 content_sha256,
+                replace,
             )
             manga = self.database.get_manga(manga_id)
         already_imported = bool(result.pop("_already_imported", False))
@@ -987,6 +995,7 @@ class TankarrService:
         staged_cbz: Path,
         archive_sha256: str,
         content_sha256: str,
+        replace: bool = False,
     ) -> dict[str, Any]:
         self.assert_mutations_allowed()
         if chapter.get("provider") not in EXTERNAL_IMPORT_PROVIDERS:
@@ -1048,6 +1057,19 @@ class TankarrService:
                 raise ExternalImportConflict(
                     "Torrent chapter identity collides with another release"
                 )
+
+        if replace and existing is not None and existing.get("downloaded"):
+            # The operator explicitly chose this file to replace the owned
+            # book (R12): retire the old file to the recycle bin with a
+            # receipt — the assembly-upgrade pattern, never a delete.
+            return self._replace_assembled_import_locked(
+                manga,
+                existing,
+                imported_chapter,
+                staged_cbz,
+                archive_sha256,
+                content_sha256,
+            )
 
         from tankarr.assembly_provenance import assembly_provenance, proven_assembly
 

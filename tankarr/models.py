@@ -201,6 +201,14 @@ class TorrentImportRequest(BaseModel):
     # A book whose name carries no number is unplaceable on its own; naming it
     # is the one thing that makes such a release importable at all.
     assigned: list[AssignedBook] | None = Field(default=None, max_length=500)
+    # The operator's explicit decision to import anyway, overriding any import
+    # refusal (language, edition, ambiguous, already owned); the decision is
+    # recorded in the job's language evidence.
+    force: bool = False
+    # Which of the selected files may replace the book already owning their
+    # slot, by relative path; the old file is retired to the recycle bin with
+    # a receipt, never deleted outright.
+    replace_paths: list[str] | None = Field(default=None, max_length=500)
 
 
 class MonitorChapterRequest(BaseModel):

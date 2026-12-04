@@ -18,6 +18,7 @@ from tankarr.archive import package_cbz, sha256, validate_cbz
 from tankarr.config import Settings
 from tankarr.database import Database
 from tankarr.importer import (
+    LanguageReviewRequired,
     LibraryImporter,
     infer_numbered_name,
     natural_key,
@@ -1712,3 +1713,189 @@ def test_library_keeps_ambiguous_files_apart_from_known_books(tmp_path):
     assert {
         (group["items"][0]["volume"], group["items"][0]["chapter"]) for group in groups
     } == {("1", None), (None, None)}
+
+
+def _kamui_torrent_release() -> dict:
+    return {
+        "id": "2053711",
+        "provider": "nyaa",
+        "title": "The Legend of Kamui v01 (2025) (c2c) (Trite)",
+        "language": "en",
+        "category": "Literature - English-translated",
+        "size": "50 MiB",
+        "size_bytes": 52428800,
+        "seeders": 19,
+        "leechers": 2,
+        "downloads": 727,
+        "comments": 1,
+        "trusted": False,
+        "remake": False,
+        "info_hash": "d83a5fd49f4a638c93f4e90b085b1415cc7212fd",
+        "publish_at": "2025-12-13T18:15:00+00:00",
+        "source_url": "https://nyaa.si/view/2053711",
+        "torrent_url": "https://nyaa.si/download/2053711.torrent",
+        "volume": "1",
+        "chapter": None,
+        "match_score": 100,
+    }
+
+
+def _seed_kamui(database: Database) -> None:
+    database.upsert_manga(
+        {
+            "id": "kamui",
+            "provider": "local",
+            "title": "The Legend of Kamui",
+            "description": "",
+            "cover_url": None,
+            "authors": [],
+            "original_language": "ja",
+            "available_languages": ["en"],
+        },
+        "en",
+        "none",
+    )
+
+
+@pytest.mark.asyncio
+async def test_force_import_imports_despite_refused_audit_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1/R2: ``force=True`` skips the LanguageReviewRequired raise even for
+    per-file ``refused`` verdicts, imports the book, and records ``forced:
+    true`` next to the original verdicts in the evidence."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+    )
+    settings.ensure_directories()
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    _seed_kamui(database)
+    service = TankarrService(settings, database, NoopProvider(), NoopKomga())
+    importer = LibraryImporter(settings, database, service)
+    monkeypatch.setattr(
+        "tankarr.importer.audit_english_pages",
+        lambda _pages, **_kwargs: {
+            "verdict": "refused",
+            "foreign_script_detected": True,
+            "sampled_pages": 3,
+            "reason": "Sampled pages contain another alphabet",
+        },
+    )
+    content = tmp_path / "download"
+    make_volume_zip(content / "The Legend of Kamui v01.cbz")
+    job = database.create_torrent_download("kamui", _kamui_torrent_release())
+
+    with pytest.raises(LanguageReviewRequired):
+        await importer.import_torrent_download(job, content, automatic_decision=True)
+
+    result = await importer.import_torrent_download(
+        job, content, automatic_decision=True, force=True
+    )
+
+    assert result["books"] == 1
+    evidence = result["language_evidence"]
+    assert evidence["forced"] is True
+    assert evidence["ocr"][0]["automatic_decision"]["verdict"] == "refused"
+    assert evidence["ocr"][0]["automatic_decision"]["basis"] == "foreign_script"
+    chapter = database.list_all_chapters("kamui")[0]
+    assert chapter["downloaded"] is True
+
+
+class ReplaceRecordingService:
+    """Records the ``replace`` flag each published book was called with."""
+
+    def __init__(self) -> None:
+        self.publish_calls: list[dict] = []
+
+    async def publish_external_import(
+        self, _manga_id, chapter, path, *_args, replace=False, **_kwargs
+    ):
+        self.publish_calls.append({"chapter": dict(chapter), "replace": replace})
+        return {"path": str(path), "reused": False}
+
+    async def reconcile_komga_library(self):
+        return {"ready": True}
+
+
+@pytest.mark.asyncio
+async def test_replace_paths_replaces_only_the_listed_owned_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R12: a file listed in ``replace_paths`` reaches
+    ``publish_external_import(..., replace=True)`` even though its slot is
+    already owned; owned files not listed there are still skipped."""
+
+    async def run_inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr("tankarr.importer.asyncio.to_thread", run_inline)
+    monkeypatch.setattr(
+        "tankarr.importer.audit_english_pages",
+        lambda _pages, **_kwargs: {
+            "verdict": "confirmed",
+            "sampled_pages": 3,
+            "reason": "English script detected",
+            "script_evidence": {"latin": 1.0},
+        },
+    )
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+    )
+    settings.ensure_directories()
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    _seed_kamui(database)
+    for volume in ("1", "2"):
+        database.upsert_chapters(
+            "kamui",
+            [
+                {
+                    "id": f"owned-volume-{volume}",
+                    "volume": volume,
+                    "chapter": None,
+                    "title": f"Volume {volume}",
+                    "language": "en",
+                    "provider": "nyaa",
+                    "groups": [],
+                    "publish_at": None,
+                    "source_url": "",
+                    "pages": 3,
+                    "version": 1,
+                }
+            ],
+        )
+        existing = settings.library_dir / f"already-owned-v{volume}.cbz"
+        existing.write_bytes(b"already owned")
+        database.mark_chapter_downloaded(f"owned-volume-{volume}", existing)
+    service = ReplaceRecordingService()
+    importer = LibraryImporter(settings, database, service)  # type: ignore[arg-type]
+    content = tmp_path / "pack"
+    for name in ("Kamui v01.cbz", "Kamui v02.cbz", "Kamui v03.cbz"):
+        make_volume_zip(content / name)
+    job = database.create_torrent_download("kamui", _kamui_torrent_release())
+
+    result = await importer.import_torrent_download(
+        job,
+        content,
+        confirm_language=True,
+        selected_paths={"Kamui v01.cbz", "Kamui v02.cbz", "Kamui v03.cbz"},
+        replace_paths={"Kamui v01.cbz"},
+        force=True,
+    )
+
+    assert result["books"] == 2
+    assert result["already_owned"] == 1
+    assert result["already_owned_paths"] == ["Kamui v02.cbz"]
+    published = sorted(
+        (call["chapter"]["volume"], call["replace"]) for call in service.publish_calls
+    )
+    assert published == [("1", True), ("3", False)]

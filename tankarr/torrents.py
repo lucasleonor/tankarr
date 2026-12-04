@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
+import re
 import shutil
 import uuid
+from collections.abc import Iterator
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -121,6 +124,25 @@ class TorrentManager:
     def _is_direct(job: dict[str, Any]) -> bool:
         return str(job.get("protocol") or "torrent") == DIRECT_PROTOCOL
 
+    @staticmethod
+    def _accepts_keyword(function, name: str) -> bool:
+        """Whether a callable can receive the keyword ``name``.
+
+        The real ``LibraryImporter`` declares ``force``/``replace_paths``; a
+        substitute that does not (and takes no ``**kwargs``) is simply called
+        without them, keeping its default behavior.
+        """
+        try:
+            parameters = inspect.signature(function).parameters
+        except (TypeError, ValueError):  # not introspectable: assume it accepts
+            return True
+        if name in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
     async def start(self) -> None:
         if self.task is not None and not self.task.done():
             return
@@ -184,8 +206,12 @@ class TorrentManager:
         )
 
     async def _finish_seeded(self) -> int:
-        """remove_when_seeded: drop imported torrents qBittorrent has paused
-        at its ratio/time limits. Nothing happens under the other actions."""
+        """remove_when_seeded: drop torrents qBittorrent has paused at its
+        ratio/time limits. Nothing happens under the other actions.
+
+        A refused download kept seeding under this action is visited too: when
+        its client entry goes, the payload moves to the recycle bin then (R8).
+        """
 
         if self.completed_action != "remove_when_seeded":
             return 0
@@ -216,10 +242,62 @@ class TorrentManager:
                 self.database.update_torrent_download(
                     job["id"], message=redact_secrets(str(exc))[:500]
                 )
+        for job in self._iter_deferred_recycle_jobs():
+            if str(job.get("qbit_state") or "").casefold() == "removed":
+                continue
+            if str(job.get("protocol") or "torrent") in {"usenet", DIRECT_PROTOCOL}:
+                continue
+            try:
+                current = await self.qbittorrent.torrent_info(job["info_hash"])
+                if current is None:
+                    # The client entry is already gone: retire the payload now.
+                    self.database.update_torrent_download(
+                        job["id"], qbit_state="removed"
+                    )
+                else:
+                    self._assert_managed_category(job, current)
+                    if (
+                        str(current.get("state") or "").casefold()
+                        not in SEEDED_QBIT_STATES
+                    ):
+                        continue
+                    await self._remove_from_client(
+                        job, "seeding finished, removed from qBittorrent"
+                    )
+                removed += 1
+                await self._recycle_rejected_payload(
+                    self.database.get_torrent_download(job["id"]),
+                    detach_from_client=False,
+                )
+            except QBitTorrentError as exc:
+                self.database.update_torrent_download(
+                    job["id"], message=redact_secrets(str(exc))[:500]
+                )
         return removed
 
-    async def _recycle_rejected_payload(self, job: dict[str, Any]) -> dict[str, Any]:
-        """Detach a refused grab without deleting bytes, then retain its payload."""
+    def _iter_deferred_recycle_jobs(self) -> Iterator[dict[str, Any]]:
+        """Refusals kept seeding under remove_when_seeded, in bounded pages."""
+        before_id: int | None = None
+        while batch := self.database.list_torrent_downloads(
+            statuses=("failed",), limit=200, before_id=before_id
+        ):
+            for job in batch:
+                if (job.get("language_evidence") or {}).get(
+                    "recycle_payload_when_seeded"
+                ):
+                    yield job
+            if len(batch) < 200:
+                break
+            before_id = int(batch[-1]["id"])
+
+    async def _recycle_rejected_payload(
+        self, job: dict[str, Any], *, detach_from_client: bool = True
+    ) -> dict[str, Any]:
+        """Detach a refused grab without deleting bytes, then retain its payload.
+
+        ``detach_from_client=False`` skips the client removal when the entry is
+        already gone (a remove_when_seeded refusal recycled by ``_finish_seeded``).
+        """
         from tankarr.download_recycle import recycle_payload
 
         self.service.assert_mutations_allowed()
@@ -268,7 +346,7 @@ class TorrentManager:
                         )
             if not os.access(resolved_root, os.W_OK):
                 return await self._retire_on_read_only_mount(job)
-            if not self._is_direct(job):
+            if detach_from_client and not self._is_direct(job):
                 if job.get("protocol") == "usenet":
                     if self.sabnzbd is None or not job.get("client_id"):
                         raise ValueError("The Usenet client is unavailable")
@@ -366,21 +444,272 @@ class TorrentManager:
             ),
         )
 
+    @staticmethod
+    def _refusal_details(evidence: dict[str, Any]) -> list[dict[str, Any]]:
+        """Per-file audit verdicts that were not confirmed (R14).
+
+        Each entry carries the file path, the verdict, the basis (e.g.
+        ``filename_language``) and the human-readable reason from
+        ``language_evidence.ocr[]``.
+        """
+        details: list[dict[str, Any]] = []
+        for entry in evidence.get("ocr") or []:
+            if not isinstance(entry, dict):
+                continue
+            decision = entry.get("automatic_decision") or entry
+            verdict = str(decision.get("verdict") or "")
+            if not verdict or verdict == "confirmed":
+                continue
+            basis = str(decision.get("basis") or "")
+            details.append(
+                {
+                    "path": str(entry.get("path") or ""),
+                    "verdict": verdict,
+                    "basis": basis,
+                    "label": basis or verdict,
+                    "reason": str(decision.get("reason") or ""),
+                    "sampled_pages": entry.get(
+                        "sampled_pages", decision.get("sampled_pages")
+                    ),
+                }
+            )
+        return details
+
+    @staticmethod
+    def _dominant_basis(details: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """The most common explicitly named basis among the refused files."""
+        named = [detail for detail in details if detail.get("basis")]
+        if not named:
+            return None
+        counts: dict[str, int] = {}
+        for detail in named:
+            counts[detail["basis"]] = counts.get(detail["basis"], 0) + 1
+        basis = max(counts, key=lambda item: (counts[item], item))
+        for detail in named:
+            if detail["basis"] == basis:
+                return detail
+        return None
+
+    def _log_refusal(self, job: dict[str, Any], evidence: dict[str, Any]) -> None:
+        """R14: one warning per refused file plus a release-level summary."""
+        title = redact_secrets(str(job.get("title") or ""))
+        details = self._refusal_details(evidence)
+        skip_decisions = evidence.get("skip_decisions") or []
+        for detail in details:
+            logger.warning(
+                "Torrent import refused for release %s: file %s verdict=%s basis=%s "
+                "reason=%s sampled_pages=%s",
+                title,
+                redact_secrets(detail["path"] or "(release)"),
+                detail["verdict"],
+                detail["label"],
+                redact_secrets(detail["reason"]),
+                detail["sampled_pages"],
+            )
+        if details:
+            dominant = self._dominant_basis(details)
+            basis = dominant["basis"] if dominant else details[0]["label"]
+            reason = dominant["reason"] if dominant else details[0]["reason"]
+            logger.warning(
+                "Torrent import refused for release %s: %d file(s) refused, dominant "
+                "basis %s (%s), %d skip decision(s)",
+                title,
+                len(details),
+                basis,
+                redact_secrets(reason),
+                len(skip_decisions),
+            )
+
+    def _refusal_message(self, message: str, evidence: dict[str, Any]) -> str:
+        """Name the dominant refusal basis in the stored job message (R14)."""
+        dominant = self._dominant_basis(self._refusal_details(evidence))
+        if dominant is None:
+            return redact_secrets(message)[:500]
+        note = (
+            f"{dominant['reason']} ({dominant['basis']})"
+            if dominant["reason"]
+            else dominant["basis"]
+        )
+        return redact_secrets(f"Import refused: {note} — {message}")[:500]
+
+    _HINT_RANGE = re.compile(r"\s*(\d+)\s*(?:[-~]\s*(\d+))?\s*")
+
+    @classmethod
+    def _expand_number_hint(cls, hint: str) -> list[str]:
+        """Range-aware expansion of a volume/chapter hint ("7", "1-2", "1,3")."""
+        numbers: list[str] = []
+        for part in str(hint or "").split(","):
+            match = cls._HINT_RANGE.fullmatch(part)
+            if not match:
+                continue
+            first = int(match.group(1))
+            last = int(match.group(2) or first)
+            if first < 1 or last < first or last - first > 200:
+                continue
+            numbers.extend(str(value) for value in range(first, last + 1))
+        return numbers
+
+    @staticmethod
+    def _slot_identity(language: object, volume: object, chapter: object) -> str | None:
+        """The library slot key for one volume/chapter, when it is well-formed."""
+        try:
+            return local_release_identity(language, volume, chapter)
+        except ValueError:
+            return None
+
+    def _covered_slot_identities(self, job: dict[str, Any]) -> set[str]:
+        """Slot identities a refused release covers (R7/D9).
+
+        Range-aware volume/chapter hints plus the assignments and skip
+        decisions recorded on the job and in its language evidence.
+        """
+        language = str(job.get("language") or "en")
+        slots: set[str] = set()
+        for number in self._expand_number_hint(str(job.get("volume_hint") or "")):
+            identity = self._slot_identity(language, number, None)
+            if identity is not None:
+                slots.add(identity)
+        for number in self._expand_number_hint(str(job.get("chapter_hint") or "")):
+            identity = self._slot_identity(language, None, number)
+            if identity is not None:
+                slots.add(identity)
+        evidence = job.get("language_evidence") or {}
+        mappings: list[Any] = list((job.get("assigned") or {}).values())
+        mappings.extend(evidence.get("skip_decisions") or [])
+        mappings.extend((evidence.get("import_decisions") or {}).get("skipped") or [])
+        for mapping in mappings:
+            if not isinstance(mapping, dict):
+                continue
+            identity = self._slot_identity(
+                language, mapping.get("volume"), mapping.get("chapter")
+            )
+            if identity is not None:
+                slots.add(identity)
+        return slots
+
+    def _mark_replaced_failed_jobs(self, imported_job: dict[str, Any]) -> None:
+        """R7/D5/D9: after a successful import, a still-failed job of the same
+        series is marked "Replaced by {importing title}" only when every
+        volume/chapter slot its release covers is already downloaded in the
+        library; it stays visible as failed. Partially covered packs keep
+        their original error message and stay actionable."""
+        manga_id = str(imported_job.get("manga_id") or "")
+        if not manga_id:
+            return
+        try:
+            chapters = self.database.list_all_chapters(manga_id)
+        except KeyError:
+            return
+        downloaded: set[str] = set()
+        for chapter in chapters:
+            if not chapter.get("downloaded"):
+                continue
+            identity = self._slot_identity(
+                chapter.get("language"), chapter.get("volume"), chapter.get("chapter")
+            )
+            if identity is not None:
+                downloaded.add(identity)
+        title = str(imported_job.get("title") or "")
+        for failed in self.database.list_torrent_downloads(
+            manga_id=manga_id, statuses=("failed",), limit=500
+        ):
+            if failed["id"] == imported_job["id"]:
+                continue
+            slots = self._covered_slot_identities(failed)
+            if not slots or not slots.issubset(downloaded):
+                continue
+            self.database.update_torrent_download(
+                failed["id"],
+                message=redact_secrets(
+                    f"Replaced by {title} (every volume/chapter this release "
+                    "covers is already in the library)"
+                ),
+            )
+
     async def _refuse_import(self, job, content, message, *, evidence=None):
         evidence = dict(
             evidence if evidence is not None else job.get("language_evidence") or {}
         )
         evidence["payload_retirement_key"] = uuid.uuid4().hex
+        self._log_refusal(job, evidence)
+        # R8: refusal-time retention follows torrent_completed_action. When the
+        # setting is absent, keep the historic remove-and-recycle refusal.
+        action = getattr(self.settings, "torrent_completed_action", None)
+        if action == "seed":
+            # Keep the torrent seeding in the client (no hit-and-run) and
+            # retain the payload in place for the operator's review.
+            return self.database.update_torrent_download(
+                job["id"],
+                status="failed",
+                progress=1,
+                content_path=content,
+                message=self._refusal_message(message, evidence),
+                qbit_state="review_required",
+                language_evidence=evidence,
+            )
         failed = self.database.update_torrent_download(
             job["id"],
             status="failed",
             progress=1,
             content_path=content,
-            message=message,
+            message=self._refusal_message(message, evidence),
             qbit_state="recycle_pending",
             language_evidence=evidence,
         )
+        if action == "remove_when_seeded":
+            # Leave the torrent seeding; _finish_seeded moves the payload to
+            # the recycle bin once the seeding limits remove the client entry.
+            evidence["recycle_payload_when_seeded"] = True
+            return self.database.update_torrent_download(
+                job["id"], qbit_state="seeding", language_evidence=evidence
+            )
         return await self._recycle_rejected_payload(failed)
+
+    def _recycle_bin_root(self, job: dict[str, Any]) -> Path | None:
+        """The service recycle bin root on this job's download filesystem."""
+        from tankarr.download_recycle import BIN_NAME
+
+        if self._is_direct(job):
+            return self.direct_download_dir / BIN_NAME
+        key = (
+            "usenet_download_dir"
+            if str(job.get("protocol") or "") == "usenet"
+            else "torrent_download_dir"
+        )
+        configured = getattr(self.settings, key, None)
+        if configured is None:
+            return None
+        return Path(configured) / BIN_NAME
+
+    def _find_retained_content(self, job: dict[str, Any]) -> Path | None:
+        """The retained payload or the recycled one, if either still exists.
+
+        Order: the retained ``content_path``, then ``language_evidence.
+        retired_payload`` validated to stay inside the recycle bin root (R5/D2).
+        """
+        retained = str(job.get("content_path") or "")
+        if retained and Path(retained).exists():
+            return Path(retained)
+        evidence = job.get("language_evidence") or {}
+        retired = str(evidence.get("retired_payload") or "")
+        if retired:
+            bin_root = self._recycle_bin_root(job)
+            if bin_root is not None:
+                resolved = Path(retired).resolve()
+                if resolved.is_relative_to(bin_root.resolve()) and resolved.exists():
+                    return Path(retired)
+        return None
+
+    def _resolve_retained_content(self, job: dict[str, Any]) -> Path:
+        """Find the bytes of a download whose client entry is gone (R5/D2)."""
+        retained = self._find_retained_content(job)
+        if retained is not None:
+            return retained
+        raise FileNotFoundError(
+            "The downloaded payload is gone: neither the download client, the "
+            "retained payload nor the recycle bin holds it anymore; Retry fetches "
+            "it again"
+        )
 
     async def sweep_orphans(self) -> dict[str, Any]:
         """Remove Tankarr's own torrents in its category that no job references.
@@ -825,7 +1154,13 @@ class TorrentManager:
                     statuses=("failed",), limit=500
                 ):
                     if failed.get("qbit_state") == "recycle_pending":
-                        await self._recycle_rejected_payload(failed)
+                        evidence = failed.get("language_evidence") or {}
+                        await self._recycle_rejected_payload(
+                            failed,
+                            detach_from_client=not evidence.get(
+                                "recycle_payload_when_seeded"
+                            ),
+                        )
                 for previous in self.database.list_torrent_downloads(
                     statuses=("review",), limit=500
                 ):
@@ -1211,6 +1546,8 @@ class TorrentManager:
         skip_unnumbered: bool = False,
         selected_paths: set[str] | None = None,
         assigned: dict[str, dict[str, Any]] | None = None,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         self.service.assert_mutations_allowed()
         async with self._operation_lock:
@@ -1230,6 +1567,8 @@ class TorrentManager:
                     skip_unnumbered=skip_unnumbered,
                     selected_paths=selected_paths,
                     assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
                 )
             if str(job.get("protocol") or "torrent") == "usenet":
                 current_job = await self._poll_usenet(job)
@@ -1242,10 +1581,26 @@ class TorrentManager:
                     skip_unnumbered=skip_unnumbered,
                     selected_paths=selected_paths,
                     assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
                 )
             current = await self.qbittorrent.torrent_info(job["info_hash"])
             if current is None:
-                raise FileNotFoundError("Torrent is missing from qBittorrent")
+                if not force:
+                    raise FileNotFoundError("Torrent is missing from qBittorrent")
+                # The torrent left the client (a refusal recycled it, or it
+                # was removed externally): a force import still looks for the
+                # bytes in the retained payload or the recycle bin (R5/D2).
+                return await self._import(
+                    job,
+                    {},
+                    confirm_language=confirm_language,
+                    skip_unnumbered=skip_unnumbered,
+                    selected_paths=selected_paths,
+                    assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
+                )
             current_job = self._record_qbit_state(job, current)
             if current_job["status"] != "completed":
                 raise ValueError("qBittorrent has not completed this download")
@@ -1256,6 +1611,8 @@ class TorrentManager:
                 skip_unnumbered=skip_unnumbered,
                 selected_paths=selected_paths,
                 assigned=assigned,
+                force=force,
+                replace_paths=replace_paths,
             )
 
     def _edition_conflict(self, job: dict[str, Any]) -> str | None:
@@ -1314,6 +1671,8 @@ class TorrentManager:
         skip_unnumbered: bool = False,
         selected_paths: set[str] | None = None,
         assigned: dict[str, dict[str, Any]] | None = None,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         if self._is_direct(job):
             content = Path(str(job.get("content_path") or ""))
@@ -1326,7 +1685,19 @@ class TorrentManager:
         elif str(job.get("protocol") or "torrent") == "usenet":
             content = self.sabnzbd.local_content_path(current)
         else:
-            content = self.qbittorrent.local_content_path(current)
+            if force and not current:
+                # No client entry anymore: the retained payload or the recycle
+                # bin are the only places the bytes can still be (R5/D2).
+                content = self._resolve_retained_content(job)
+            else:
+                content = self.qbittorrent.local_content_path(current)
+                if force and not content.exists():
+                    # The client's copy is gone (refused and recycled, or
+                    # removed externally): fall back to the retained payload
+                    # or the recycle bin when they still hold the bytes (R5/D2).
+                    retained = self._find_retained_content(job)
+                    if retained is not None:
+                        content = retained
         if (job.get("language_evidence") or {}).get("translation_request"):
             translations = getattr(self, "translations", None)
             if translations is None:
@@ -1355,12 +1726,22 @@ class TorrentManager:
             selected_paths = set(job["selected_paths"])
         if assigned is None:
             assigned = job.get("assigned")
-        if selected_paths is None and assigned is None:
+        if selected_paths is None and assigned is None and not force:
+            # An explicit force import overrides the edition refusal too (R1/D7).
             conflict = self._edition_conflict(job)
             if conflict:
                 return await self._refuse_import(job, content, conflict)
         try:
-            result = await self.importer.import_torrent_download(
+            # The importer's force/replace_paths default off; forward them only
+            # when set and only to callables that accept them, so an unforced
+            # import is byte-for-byte the old call (R3).
+            importer_call = self.importer.import_torrent_download
+            force_kwargs: dict[str, Any] = {}
+            if force and self._accepts_keyword(importer_call, "force"):
+                force_kwargs["force"] = True
+            if replace_paths and self._accepts_keyword(importer_call, "replace_paths"):
+                force_kwargs["replace_paths"] = set(replace_paths)
+            result = await importer_call(
                 job,
                 content,
                 confirm_language=confirm_language,
@@ -1368,6 +1749,7 @@ class TorrentManager:
                 selected_paths=selected_paths,
                 assigned=assigned,
                 automatic_decision=not confirm_language,
+                **force_kwargs,
             )
         except LanguageReviewRequired as exc:
             return await self._refuse_import(
@@ -1439,6 +1821,8 @@ class TorrentManager:
             language_evidence=evidence,
             message=import_message,
         )
+        # R7/D9: fully covered still-failed jobs of this series are now replaced.
+        self._mark_replaced_failed_jobs(updated)
         usenet = str(job.get("protocol") or "torrent") == "usenet"
         if self._is_direct(job):
             # The staging copy has done its job; the library holds the book.

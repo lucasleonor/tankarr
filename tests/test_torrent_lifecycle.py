@@ -12,7 +12,9 @@ from tests.test_torrents import (
     FakeProwlarr,
     FakeQBitTorrent,
     FakeService,
+    SuccessfulImporter,
     direct_release,
+    release,
     seed,
 )
 
@@ -264,3 +266,104 @@ def test_cleanup_pagination_does_not_skip_rows_removed_during_iteration(manager)
         manager.database.update_torrent_download(row["id"], qbit_state="removed")
     assert visited == [row["id"] for row in reversed(rows)]
     assert list(manager.database.iter_torrent_cleanup()) == []
+
+
+REFUSAL_MESSAGE = (
+    "Import refused: the pages or release language conflict with the series language."
+)
+
+
+def refused_pack(database, *, info_hash: str) -> dict:
+    """A still-failed job whose release covers volumes 1-2, refused on language."""
+    job = database.create_torrent_download(
+        "kamui", {**release(info_hash=info_hash), "id": f"release-{info_hash[:8]}"}
+    )
+    return database.update_torrent_download(
+        job["id"],
+        status="failed",
+        qbit_state="review_required",
+        message=REFUSAL_MESSAGE,
+        language_evidence={"verdict": "review"},
+    )
+
+
+def own_volume(database, tmp_path, volume: str) -> None:
+    """Record a downloaded volume slot in the library for the seeded series."""
+    database.upsert_chapters(
+        "kamui",
+        [
+            {
+                "id": f"vol-{volume}",
+                "volume": volume,
+                "chapter": None,
+                "title": f"Volume {volume}",
+                "language": "en",
+                "provider": "nyaa",
+                "groups": [],
+                "publish_at": None,
+                "source_url": "",
+                "pages": 3,
+                "version": 1,
+            }
+        ],
+    )
+    library_file = tmp_path / "library" / f"v{volume}.cbz"
+    library_file.parent.mkdir(parents=True, exist_ok=True)
+    library_file.write_bytes(b"owned bytes")
+    database.mark_chapter_downloaded(f"vol-{volume}", library_file)
+
+
+def importing_pack(database, *, info_hash: str, title: str) -> dict:
+    return database.create_torrent_download(
+        "kamui",
+        {
+            **release(info_hash=info_hash),
+            "id": f"release-{info_hash[:8]}",
+            "title": title,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_successful_import_marks_fully_covered_failed_pack_as_replaced(
+    manager, tmp_path
+):
+    # R7/D5/D9: once a later download of the same series imports successfully,
+    # a still-failed job whose covered slots are ALL downloaded in the library
+    # is marked "Replaced by {importing title}" but stays visible as failed.
+    database = manager.database
+    manager.importer = SuccessfulImporter()
+    own_volume(database, tmp_path, "1")
+    own_volume(database, tmp_path, "2")
+    refused = refused_pack(database, info_hash="a" * 40)
+    importing_title = "The Legend of Kamui v01-02 (2026) (Digital) (OtherGroup)"
+    importing = importing_pack(database, info_hash="b" * 40, title=importing_title)
+
+    result = await manager._import(importing, {}, confirm_language=False)
+
+    assert result["status"] == "imported"
+    replaced = database.get_torrent_download(refused["id"])
+    assert replaced["status"] == "failed"
+    assert replaced["message"].startswith(f"Replaced by {importing_title}")
+
+
+@pytest.mark.asyncio
+async def test_partially_covered_failed_pack_keeps_its_error_message(manager, tmp_path):
+    # D9: while any slot the failed pack covers is still missing from the
+    # library, the job keeps its original refusal message and stays actionable.
+    database = manager.database
+    manager.importer = SuccessfulImporter()
+    own_volume(database, tmp_path, "1")  # volume 2 of the "1-2" pack is missing
+    refused = refused_pack(database, info_hash="a" * 40)
+    importing = importing_pack(
+        database,
+        info_hash="b" * 40,
+        title="The Legend of Kamui v01-02 (2026) (Digital) (OtherGroup)",
+    )
+
+    result = await manager._import(importing, {}, confirm_language=False)
+
+    assert result["status"] == "imported"
+    kept = database.get_torrent_download(refused["id"])
+    assert kept["status"] == "failed"
+    assert kept["message"] == REFUSAL_MESSAGE
