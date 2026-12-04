@@ -1933,3 +1933,326 @@ async def test_rejected_payload_on_a_read_only_mount_is_kept_for_review(
     assert content.exists()
     # Nothing left to retry on the next poll.
     assert await manager.poll_once() == {"checked": 0, "imported": 0}
+
+
+REFUSAL_EVIDENCE: dict = {
+    "verdict": "review",
+    "ocr": [
+        {
+            "path": "Kamui v01 [French].cbz",
+            "automatic_decision": {
+                "verdict": "refused",
+                "basis": "filename_language",
+                "reason": "Release or file name declares another language",
+            },
+        }
+    ],
+}
+
+
+class ForceAwareReviewingImporter:
+    """The importer as force import needs it: without ``force`` it refuses with
+    ``LanguageReviewRequired``; with ``force`` it imports anyway and records
+    ``forced: true`` next to the original per-file verdicts."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def import_torrent_download(self, job, content, *, force=False, **kwargs):
+        self.calls.append({"force": force, "content": Path(content), **kwargs})
+        if not force:
+            raise LanguageReviewRequired(dict(REFUSAL_EVIDENCE))
+        return {
+            "paths": [str(Path(content) / f"{job['id']}.cbz")],
+            "language_evidence": {
+                **REFUSAL_EVIDENCE,
+                "verdict": "confirmed",
+                "forced": True,
+            },
+            "books": 1,
+        }
+
+
+def _completed_manager(tmp_path: Path, importer, content: Path):
+    """A manager whose qBittorrent reports the seeded job as fully downloaded."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(job["id"], status="completed")
+    content.mkdir(exist_ok=True)
+    qbit = FakeQBitTorrent(content)
+    qbit.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+    manager = TorrentManager(
+        database, FakeService(tmp_path), importer, FakeMetadata(), FakeProwlarr(), qbit
+    )
+    return database, qbit, manager, job
+
+
+@pytest.mark.asyncio
+async def test_force_import_past_language_review_records_forced_evidence(
+    tmp_path: Path,
+):
+    """R1/R2: an explicit force imports a release the automatic audit refused,
+    and the stored evidence keeps the original verdicts plus ``forced: true``."""
+    importer = ForceAwareReviewingImporter()
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, importer, tmp_path / "download"
+    )
+
+    result = await manager.import_now(job["id"], force=True)
+
+    assert result["status"] == "imported"
+    assert importer.calls[0]["force"] is True
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "imported"
+    evidence = stored["language_evidence"]
+    assert evidence["forced"] is True
+    assert evidence["ocr"][0]["automatic_decision"]["verdict"] == "refused"
+    assert evidence["ocr"][0]["automatic_decision"]["basis"] == "filename_language"
+
+
+@pytest.mark.asyncio
+async def test_force_import_skips_the_edition_conflict_for_a_books_kept_series(
+    tmp_path: Path,
+):
+    """R1/D7: force also overrides the edition refusal — a chapter release for
+    a series kept as books imports instead of being refused."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    database.list_chapters = lambda manga_id, language: [  # type: ignore[method-assign]
+        _downloaded(None, "1", "volume"),
+        _downloaded(None, "2", "volume"),
+    ]
+    chapter_item = {
+        **release(),
+        "id": "2053713",
+        "info_hash": "e" * 40,
+        "title": "The Legend of Kamui c003 (2025) (c2c) (Trite)",
+        "volume": None,
+        "chapter": "3",
+        "size": "50 MiB",
+        "size_bytes": 52428800,
+    }
+    refused_job = database.create_torrent_download("kamui", chapter_item)
+    forced_job = database.create_torrent_download(
+        "kamui", {**chapter_item, "id": "2053714", "info_hash": "f" * 40}
+    )
+    database.update_torrent_download(refused_job["id"], status="completed")
+    database.update_torrent_download(forced_job["id"], status="completed")
+    content = tmp_path / "download"
+    content.mkdir()
+    qbit = FakeQBitTorrent(content)
+    qbit.current = {
+        "hash": refused_job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        SuccessfulImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        qbit,
+    )
+
+    # Without force the chapter release is still refused.
+    plain = await manager.import_now(refused_job["id"])
+    assert plain["status"] == "failed"
+    assert "Edition mismatch" in plain["message"]
+
+    qbit.current = {
+        "hash": forced_job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+    forced = await manager.import_now(forced_job["id"], force=True)
+    assert forced["status"] == "imported"
+
+
+@pytest.mark.asyncio
+async def test_force_import_reads_the_retired_payload_when_the_client_content_is_gone(
+    tmp_path: Path,
+):
+    """R5/D2: after a refusal moved the payload to the recycle bin and removed
+    the torrent, a force import still finds the bytes via
+    ``language_evidence.retired_payload`` — no re-download."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    content = tmp_path / "download"
+    content.mkdir()
+    qbit = FakeQBitTorrent(content)
+    qbit.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        ReviewingImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        qbit,
+    )
+
+    await manager.poll_once()  # refuses, recycles the payload, removes the torrent
+
+    refused = database.get_torrent_download(job["id"])
+    assert refused["status"] == "failed"
+    retired = Path(str(refused["language_evidence"]["retired_payload"]))
+    assert retired.is_dir()
+    assert not content.exists()
+    assert qbit.current is None
+
+    forcing = ForceAwareReviewingImporter()
+    manager.importer = forcing
+    result = await manager.import_now(job["id"], force=True)
+
+    assert result["status"] == "imported"
+    assert forcing.calls[0]["force"] is True
+    assert forcing.calls[0]["content"] == retired
+    stored = database.get_torrent_download(job["id"])
+    assert stored["language_evidence"]["forced"] is True
+
+
+@pytest.mark.asyncio
+async def test_force_import_without_any_payload_fails_with_a_clear_error(
+    tmp_path: Path,
+):
+    """R5: when neither the client content path nor a retired payload exists
+    (purged or never downloaded), the force import errors clearly."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"],
+        status="failed",
+        content_path=str(tmp_path / "download"),
+        language_evidence={
+            "retired_payload": str(
+                tmp_path / ".tankarr-download-recycle" / "1" / "payload"
+            )
+        },
+    )
+    qbit = FakeQBitTorrent(tmp_path / "download")  # current is None: torrent gone
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        SuccessfulImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        qbit,
+    )
+
+    with pytest.raises(FileNotFoundError, match="gone"):
+        await manager.import_now(job["id"], force=True)
+
+
+@pytest.mark.asyncio
+async def test_language_review_refusal_without_force_is_unchanged(
+    tmp_path: Path,
+):
+    """R3: without an explicit force the automatic refusal still fails the job
+    and recycles the payload."""
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, ReviewingImporter(), tmp_path / "download"
+    )
+
+    result = await manager.import_now(job["id"])
+
+    assert result["status"] == "failed"
+    assert "Import refused" in result["message"]
+    stored = database.get_torrent_download(job["id"])
+    assert stored["language_evidence"]["verdict"] == "review"
+    assert Path(str(stored["language_evidence"]["retired_payload"])).exists()
+
+
+def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R12/D10 wire contract: POST /api/torrents/{id}/import accepts ``force``
+    and ``replace_paths`` and hands them to ``Torrents.import_now``."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+        torrent_poll_interval_seconds=300,
+    )
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(job["id"], status="failed")
+
+    calls: list[dict] = []
+
+    async def fake_import_now(self, download_id, **kwargs):
+        calls.append({"download_id": download_id, **kwargs})
+        return database.get_torrent_download(download_id)
+
+    monkeypatch.setattr(TorrentManager, "import_now", fake_import_now)
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            f"/api/torrents/{job['id']}/import",
+            json={
+                "force": True,
+                "replace_paths": ["Kamui v01.cbz"],
+                "selected_paths": ["Kamui v01.cbz"],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+    assert calls[0]["download_id"] == job["id"]
+    assert calls[0]["force"] is True
+    assert set(calls[0]["replace_paths"]) == {"Kamui v01.cbz"}
+    assert calls[0]["selected_paths"] == {"Kamui v01.cbz"}
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_logs_each_file_verdict_basis_reason_and_names_the_dominant_basis(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """R14: the refusal logs one warning per file with verdict/basis/reason and
+    the release title, and the job message names the dominant basis."""
+    import logging
+
+    importer = ForceAwareReviewingImporter()
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, importer, tmp_path / "download"
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await manager.import_now(job["id"])
+
+    assert result["status"] == "failed"
+    stored = database.get_torrent_download(job["id"])
+    assert "filename_language" in stored["message"]
+    text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+    # Per-file verdict, basis and reason, plus the release title.
+    assert "Kamui v01 [French].cbz" in text
+    assert "refused" in text
+    assert "filename_language" in text
+    assert "Release or file name declares another language" in text
+    assert "The Legend of Kamui v01-02" in text

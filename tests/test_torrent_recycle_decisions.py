@@ -128,3 +128,76 @@ async def test_misconfigured_download_root_cannot_retire_library(tmp_path):
     assert failed["qbit_state"] == "recycle_pending"
     assert (content / "v1.cbz").read_bytes() == b"retained bytes"
     assert not qbit.deleted
+
+
+REFUSAL_MESSAGE = (
+    "Import refused: the pages or release language conflict with the series language."
+)
+
+
+@pytest.mark.asyncio
+async def test_seed_action_keeps_refused_torrent_in_client_and_payload_in_place(
+    tmp_path,
+):
+    # R8: under "seed" a refusal must not hit-and-run — the client entry stays
+    # and the payload is retained in the download dir for the operator.
+    database, manager, qbit, job, content = context(tmp_path)
+    manager.service.settings.torrent_completed_action = "seed"
+    failed = await manager._refuse_import(job, content, REFUSAL_MESSAGE)
+    assert failed["status"] == "failed"
+    assert failed["qbit_state"] == "review_required"
+    assert qbit.deleted == []
+    assert (content / "v1.cbz").read_bytes() == b"retained bytes"
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "failed"
+    assert stored["qbit_state"] == "review_required"
+    assert REFUSAL_MESSAGE in stored["message"]
+
+
+@pytest.mark.asyncio
+async def test_remove_after_import_action_removes_torrent_and_recycles_payload(
+    tmp_path,
+):
+    # R8: under "remove_after_import" the refusal path keeps today's behavior —
+    # detach from the client without deleting files, move the payload to the
+    # service recycle bin, and say so in the job message.
+    database, manager, qbit, job, content = context(tmp_path)
+    manager.service.settings.torrent_completed_action = "remove_after_import"
+    failed = await manager._refuse_import(job, content, REFUSAL_MESSAGE)
+    assert failed["status"] == "failed"
+    assert failed["qbit_state"] == "removed"
+    assert qbit.deleted == [(job["info_hash"], False)]
+    retired = Path(failed["language_evidence"]["retired_payload"])
+    assert (retired / "v1.cbz").read_bytes() == b"retained bytes"
+    assert not content.exists()
+    assert "recycle bin" in failed["message"]
+
+
+@pytest.mark.asyncio
+async def test_remove_when_seeded_recycles_payload_only_after_seeding_finishes(
+    tmp_path,
+):
+    # R8: under "remove_when_seeded" the refused torrent keeps seeding; only
+    # when qBittorrent pauses it at the seeding limits is the client entry
+    # removed and the payload moved to the recycle bin.
+    database, manager, qbit, job, content = context(tmp_path)
+    manager.service.settings.torrent_completed_action = "remove_when_seeded"
+    failed = await manager._refuse_import(job, content, REFUSAL_MESSAGE)
+    assert failed["status"] == "failed"
+    assert qbit.deleted == []
+    assert (content / "v1.cbz").read_bytes() == b"retained bytes"
+    # The torrent reached its ratio/time limit and qBittorrent paused it.
+    qbit.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "stoppedUP",
+        "progress": 1,
+    }
+    await manager._finish_seeded()
+    finished = database.get_torrent_download(job["id"])
+    assert any(info_hash == job["info_hash"] for info_hash, _ in qbit.deleted)
+    assert finished["qbit_state"] == "removed"
+    retired = Path(finished["language_evidence"]["retired_payload"])
+    assert (retired / "v1.cbz").read_bytes() == b"retained bytes"
+    assert not (content / "v1.cbz").exists()
+    assert "recycle bin" in finished["message"]
