@@ -1873,5 +1873,25 @@
   "Creator names do not open an author page yet.": "I nomi degli autori non aprono ancora una pagina autore.",
   "The title looks like {detected}, but the series is kept in {language}: rename it.": "Il titolo sembra in {detected}, ma la serie è in {language}: rinominala.",
   "p.": "p.",
-  "Some pages still carry a translation strip at the bottom: {where}.": "Alcune pagine hanno ancora la striscia di traduzione in fondo: {where}."
+  "Some pages still carry a translation strip at the bottom: {where}.": "Alcune pagine hanno ancora la striscia di traduzione in fondo: {where}.",
+  "Already in library": "Già in biblioteca",
+  "Chapter for {path}": "Capitolo per {path}",
+  "Contested slot": "Slot conteso",
+  "Force import": "Importa forzatamente",
+  "Force import {count} files": {
+    "one": "Importa forzatamente {count} file",
+    "other": "Importa forzatamente {count} file"
+  },
+  "Import this release anyway, overriding the refusal. Pick the files to import and correct the detected volume or chapter where needed.": "Importa comunque questa release, ignorando il rifiuto. Scegli i file da importare e correggi il volume o il capitolo rilevato dove necessario.",
+  "Loading files…": "Caricamento dei file…",
+  "No number detected": "Nessun numero rilevato",
+  "Release force-imported.": "Release importata forzatamente.",
+  "Replace existing": "Sostituisci esistente",
+  "Replace the existing book for {path}": "Sostituisci il libro esistente per {path}",
+  "Select at least one file to import.": "Seleziona almeno un file da importare.",
+  "Select file {path}": "Seleziona il file {path}",
+  "Skipped files ({count})": "File saltati ({count})",
+  "The file list could not be loaded: {error}": "Impossibile caricare l'elenco dei file: {error}",
+  "This release has no importable files": "Questa release non contiene file importabili",
+  "Volume for {path}": "Volume per {path}"
 }
