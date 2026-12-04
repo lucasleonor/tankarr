@@ -561,6 +561,8 @@ export const api = {
       skipUnnumbered?: boolean;
       selectedPaths?: string[];
       assigned?: { path: string; volume?: string; chapter?: string }[];
+      force?: boolean;
+      replacePaths?: string[];
     } = {},
   ) =>
     request<TorrentDownload>(`/api/torrents/${downloadId}/import`, {
@@ -570,6 +572,8 @@ export const api = {
         skip_unnumbered: options.skipUnnumbered ?? false,
         selected_paths: options.selectedPaths ?? null,
         assigned: options.assigned ?? null,
+        force: options.force ?? false,
+        replace_paths: options.replacePaths ?? null,
       }),
     }),
   retryTorrent: (downloadId: number) =>
