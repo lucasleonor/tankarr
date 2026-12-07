@@ -1118,6 +1118,73 @@ async def test_pack_preview_and_import_use_the_same_release_context(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_contents_lists_files_of_a_payload_retired_to_the_recycle_bin(
+    tmp_path: Path,
+):
+    """R5/D2: when the recorded content_path is stale (a refusal retired the
+    payload), contents() resolves the retained bytes the same way import_now
+    does, so the force-import panel still lists the release's files."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    stale = tmp_path / "download"
+    retired = tmp_path / ".tankarr-download-recycle" / "1" / "payload"
+    retired.mkdir(parents=True)
+    database.update_torrent_download(
+        job["id"],
+        status="failed",
+        content_path=str(stale),
+        language_evidence={"retired_payload": str(retired)},
+    )
+    gone = database.create_torrent_download(
+        "kamui", {**release(), "id": "2053712", "info_hash": "e" * 40}
+    )
+    database.update_torrent_download(
+        gone["id"], status="failed", content_path=str(tmp_path / "gone")
+    )
+
+    class ScanningImporter:
+        def scan_torrent_content(self, path, *, release_title=""):
+            assert Path(path) == retired
+            return {
+                "root": str(retired),
+                "items": [
+                    {
+                        "path": "Kamui v01.cbz",
+                        "size": 10,
+                        "images": 3,
+                        "volume": "1",
+                        "chapter": None,
+                    }
+                ],
+                "skipped": [
+                    {"path": "notes.txt", "reason": "No images found in archive"}
+                ],
+            }
+
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        ScanningImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        FakeQBitTorrent(stale),
+    )
+
+    preview = await manager.contents(job["id"])
+    assert [entry["path"] for entry in preview["files"]] == ["Kamui v01.cbz"]
+    assert preview["files"][0]["volume"] == "1"
+    assert preview["skipped"] == [
+        {"path": "notes.txt", "reason": "No images found in archive"}
+    ]
+
+    # Nothing retained anywhere: the clear error stays.
+    with pytest.raises(FileNotFoundError, match="no completed content"):
+        await manager.contents(gone["id"])
+
+
+@pytest.mark.asyncio
 async def test_a_multi_book_release_reports_each_book_as_it_lands(tmp_path: Path):
     """A ten-volume pack runs for minutes; one opaque bar cannot say how many
     books are already in the library."""
@@ -2160,6 +2227,134 @@ async def test_force_import_without_any_payload_fails_with_a_clear_error(
 
     with pytest.raises(FileNotFoundError, match="gone"):
         await manager.import_now(job["id"], force=True)
+
+
+def _real_library_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_names: list[str]
+):
+    """A TorrentManager backed by the real LibraryImporter (OCR audit stubbed
+    to confirmed), recording the kwargs every import call receives."""
+    monkeypatch.setattr(
+        "tankarr.importer.audit_english_pages",
+        lambda _pages, **_kwargs: {
+            "verdict": "confirmed",
+            "sampled_pages": 3,
+            "reason": "English script detected",
+            "script_evidence": {"latin": 1.0},
+        },
+    )
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+    )
+    settings.ensure_directories()
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    published: list[dict] = []
+
+    class PublishingService(FakeService):
+        async def publish_external_import(
+            self, _manga_id, chapter, path, *_args, **_kwargs
+        ):
+            published.append(chapter)
+            return {"path": str(path), "reused": False}
+
+        async def reconcile_komga_library(self):
+            return {"ready": True}
+
+    class RecordingImporter(LibraryImporter):
+        def __init__(self, settings, database, service):
+            super().__init__(settings, database, service)
+            self.calls: list[dict] = []
+
+        async def import_torrent_download(self, job, content, **kwargs):
+            self.calls.append(kwargs)
+            return await super().import_torrent_download(job, content, **kwargs)
+
+    service = PublishingService(tmp_path)
+    importer = RecordingImporter(settings, database, service)
+    content = tmp_path / "download"
+    content.mkdir()
+    for name in file_names:
+        make_volume_zip(content / name)
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"], status="completed", content_path=str(content)
+    )
+    qbit = FakeQBitTorrent(content)
+    qbit.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+    manager = TorrentManager(
+        database, service, importer, FakeMetadata(), FakeProwlarr(), qbit
+    )
+    return database, manager, importer, job, content, published
+
+
+@pytest.mark.asyncio
+async def test_force_import_of_an_unnumbered_file_with_an_assigned_volume_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A force import is an explicit operator decision, so it runs the importer
+    in manual mode: a file the operator numbered by hand is imported, not
+    auto-dropped as ``ambiguous_numbering`` until no numbered book remains."""
+    database, manager, importer, job, content, published = _real_library_manager(
+        tmp_path, monkeypatch, ["The Legend of Kamui.cbz"]
+    )
+    assigned = {"The Legend of Kamui.cbz": {"volume": "v3", "chapter": None}}
+    selected = {"The Legend of Kamui.cbz"}
+
+    # Without force the automatic decision drops the hand-assigned label (it
+    # does not canonicalize) and refuses the whole release.
+    with pytest.raises(TorrentImportAmbiguous) as excinfo:
+        await importer.import_torrent_download(
+            job,
+            content,
+            skip_unnumbered=True,
+            selected_paths=selected,
+            assigned=assigned,
+            automatic_decision=True,
+        )
+    assert "ambiguous_numbering" in {
+        decision["reason"] for decision in excinfo.value.skip_decisions
+    }
+
+    result = await manager.import_now(
+        job["id"], force=True, selected_paths=selected, assigned=assigned
+    )
+
+    assert result["status"] == "imported"
+    assert importer.calls[-1]["force"] is True
+    assert importer.calls[-1]["automatic_decision"] is False
+    assert [chapter["volume"] for chapter in published] == ["v3"]
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "imported"
+    assert stored["language_evidence"]["automatic_decision"] is False
+
+
+@pytest.mark.asyncio
+async def test_force_import_with_nothing_selected_still_refuses_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Force lifts the automatic decisions, not the need for a choice: an empty
+    selection is refused with the skip reasons instead of importing blindly."""
+    _database, manager, importer, job, _content, _published = _real_library_manager(
+        tmp_path, monkeypatch, ["Kamui v01.cbz"]
+    )
+
+    result = await manager.import_now(job["id"], force=True, selected_paths=set())
+
+    assert result["status"] == "failed"
+    assert "no unambiguous numbered books remain" in result["message"]
+    assert importer.calls[-1]["automatic_decision"] is False
+    assert importer.calls[-1]["selected_paths"] == set()
 
 
 @pytest.mark.asyncio

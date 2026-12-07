@@ -983,6 +983,21 @@ function ForceImportPanel({
   };
 
   const selectedCount = rows?.filter((row) => row.selected).length ?? 0;
+  const allSelected = rows !== null && rows.length > 0 && selectedCount === rows.length;
+  const replaceableCount = rows?.filter((row) => row.alreadyOwned).length ?? 0;
+  const replacedSelected = rows?.filter((row) => row.selected && row.replace).length ?? 0;
+
+  // One toggle above the table: select every row, then unselect every row.
+  const toggleAll = () => {
+    if (!rows || rows.length === 0) return;
+    setRows(rows.map((row) => ({ ...row, selected: !allSelected })));
+  };
+
+  // Second toggle pair: replace (or keep) every slot the library already owns.
+  const setAllReplace = (replace: boolean) => {
+    if (!rows) return;
+    setRows(rows.map((row) => (row.alreadyOwned ? { ...row, replace } : row)));
+  };
 
   const submit = () => {
     if (!rows || busy || selectedCount === 0) return;
@@ -1003,6 +1018,7 @@ function ForceImportPanel({
   return (
     <Modal
       wide
+      className="modal-force-import"
       title={t("Force import")}
       onClose={() => !busy && onClose()}
       footer={
@@ -1040,7 +1056,35 @@ function ForceImportPanel({
       ) : rows.length === 0 ? (
         <EmptyState icon="comics" title={t("This release has no importable files")} />
       ) : (
-        <div className="data-table-frame">
+        <>
+          <div className="toolbar-group force-import-select">
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={toggleAll}>
+              {allSelected ? t("Unselect all") : t("Select all")}
+            </button>
+            <span className="muted small">
+              {t("{selected} of {total} selected", { selected: selectedCount, total: rows.length })}
+            </span>
+            {replaceableCount ? (
+              <>
+                <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAllReplace(true)}>
+                  {t("Replace all")}
+                </button>
+                <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAllReplace(false)}>
+                  {t("Replace none")}
+                </button>
+                <span className="muted small">
+                  {tn(replaceableCount, "{count} replaceable", "{count} replaceable")}
+                </span>
+              </>
+            ) : null}
+          </div>
+          {replacedSelected ? (
+            <div className="banner banner-warn">
+              <Icon name="alert" />{" "}
+              {tn(replacedSelected, "{count} existing file will be replaced — the current file is moved to the recycle bin, not deleted.", "{count} existing files will be replaced — the current files are moved to the recycle bin, not deleted.")}
+            </div>
+          ) : null}
+          <div className="data-table-frame force-import-table">
           <table className="table">
             <thead>
               <tr>
@@ -1106,7 +1150,6 @@ function ForceImportPanel({
                           aria-label={t("Replace the existing book for {path}", { path: row.path })}
                           onChange={(event) => updateRow(row.path, { replace: event.target.checked })}
                         />
-                        <span>{t("Replace existing")}</span>
                       </label>
                     ) : null}
                   </td>
@@ -1114,18 +1157,21 @@ function ForceImportPanel({
               ))}
             </tbody>
           </table>
-        </div>
+          </div>
+        </>
       )}
       {rows && selectedCount === 0 ? (
         <p className="warn-text small">{t("Select at least one file to import.")}</p>
       ) : null}
       {skipped.length ? (
-        <details className="queue-coverage">
+        // Rendered in every state, empty file list included, so "no
+        // importable files" still says why each entry was skipped.
+        <details className="queue-coverage" open={rows !== null && rows.length === 0}>
           <summary>{t("Skipped files ({count})", { count: skipped.length })}</summary>
           <div className="queue-coverage-items">
             {skipped.map((entry, index) => (
-              <span key={`${entry.path ?? "skipped"}-${index}`} className="waiting" title={entry.reason}>
-                {entry.path ?? entry.reason}
+              <span key={`${entry.path ?? "skipped"}-${index}`} className="waiting">
+                {[entry.path, entry.reason].filter(Boolean).join(" — ")}
               </span>
             ))}
           </div>

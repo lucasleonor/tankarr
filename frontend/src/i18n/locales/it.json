@@ -1345,6 +1345,7 @@
   "Unmonitored — click to monitor": "Non monitorato — clicca per monitorare",
   "Unreachable": "Non raggiungibile",
   "Unsaved changes": "Modifiche non salvate",
+  "Unselect all": "Deseleziona tutto",
   "Untitled release": "Release senza titolo",
   "Untracked library files": "File della libreria non tracciati",
   "Up to date": "Aggiornata",
@@ -1608,6 +1609,10 @@
     "one": "{count} file scaricato. Le anteprime della prima e dell'ultima pagina si caricano scorrendo.",
     "other": "{count} file scaricati. Le anteprime della prima e dell'ultima pagina si caricano scorrendo."
   },
+  "{count} existing files will be replaced — the current files are moved to the recycle bin, not deleted.": {
+    "one": "{count} file esistente verrà sostituito — il file attuale viene spostato nel cestino, non eliminato.",
+    "other": "{count} file esistenti verranno sostituiti — i file attuali vengono spostati nel cestino, non eliminati."
+  },
   "{count} expected chapters are not exposed by the current download-provider index.": "{count} capitoli previsti non sono esposti dall'indice attuale dei provider di download.",
   "{count} expected volumes are not exposed by the current download-provider index.": "{count} volumi previsti non sono esposti dall'indice attuale dei provider di download.",
   "{count} extensions updated": {
@@ -1698,6 +1703,10 @@
   "{count} releases from this source will be removed from Tankarr.": {
     "one": "{count} release di questa fonte verrà rimossa da Tankarr.",
     "other": "{count} release di questa fonte verranno rimosse da Tankarr."
+  },
+  "{count} replaceable": {
+    "one": "{count} sostituibile",
+    "other": "{count} sostituibili"
   },
   "{count} restarts": {
     "one": "{count} riavvio",
@@ -1797,6 +1806,7 @@
   "{reason}. Tankarr replaces it from another source when one carries the chapter; until then the file is kept.": "{reason}. Tankarr lo sostituisce da un'altra fonte quando una offre il capitolo; fino ad allora il file viene conservato.",
   "{reason}. The exact link can still be saved.": "{reason}. Il collegamento esatto può comunque essere salvato.",
   "{scope} unavailable: {error}": "{scope} non disponibile: {error}",
+  "{selected} of {total} selected": "{selected} di {total} selezionati",
   "{shown} of {total} history records": "{shown} di {total} voci di cronologia",
   "{shown} of {total} rows": "{shown} di {total} righe",
   "{shown} of {total} series": "{shown} di {total} serie",
@@ -1886,7 +1896,9 @@
   "Loading files…": "Caricamento dei file…",
   "No number detected": "Nessun numero rilevato",
   "Release force-imported.": "Release importata forzatamente.",
+  "Replace all": "Sostituisci tutti",
   "Replace existing": "Sostituisci esistente",
+  "Replace none": "Sostituisci nessuno",
   "Replace the existing book for {path}": "Sostituisci il libro esistente per {path}",
   "Select at least one file to import.": "Seleziona almeno un file da importare.",
   "Select file {path}": "Seleziona il file {path}",
