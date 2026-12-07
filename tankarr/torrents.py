@@ -470,6 +470,28 @@ class TorrentManager:
                 return detail
         return None
 
+    @staticmethod
+    def _skip_reason_summary(evidence: dict[str, Any]) -> str:
+        """Compact counts-by-reason summary of every skipped file, if any."""
+        counts: dict[str, int] = {}
+        decisions = evidence.get("import_decisions") or {}
+        skipped = list(decisions.get("skipped") or [])
+        skipped.extend(evidence.get("skip_decisions") or [])
+        for entry in skipped:
+            if isinstance(entry, dict):
+                reason = str(entry.get("reason") or "unknown")
+                counts[reason] = counts.get(reason, 0) + 1
+        owned = decisions.get("already_owned_paths") or []
+        if owned:
+            counts["already_owned"] = counts.get("already_owned", 0) + len(owned)
+        if not counts:
+            return ""
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:5]
+        summary = ", ".join(f"{count} {reason}" for reason, count in ranked)
+        if len(counts) > len(ranked):
+            summary += f", +{len(counts) - len(ranked)} more"
+        return summary
+
     def _log_refusal(self, job: dict[str, Any], evidence: dict[str, Any]) -> None:
         """R14: one warning per refused file plus a release-level summary."""
         title = redact_secrets(str(job.get("title") or ""))
@@ -499,11 +521,21 @@ class TorrentManager:
                 redact_secrets(reason),
                 len(skip_decisions),
             )
+        summary = self._skip_reason_summary(evidence)
+        if summary:
+            logger.warning(
+                "Torrent import refused for release %s: skipped files by reason: %s",
+                title,
+                redact_secrets(summary),
+            )
 
     def _refusal_message(self, message: str, evidence: dict[str, Any]) -> str:
         """Name the dominant refusal basis in the stored job message (R14)."""
         dominant = self._dominant_basis(self._refusal_details(evidence))
         if dominant is None:
+            summary = self._skip_reason_summary(evidence)
+            if summary:
+                message = f"{message} — skipped: {summary}"
             return redact_secrets(message)[:500]
         note = (
             f"{dominant['reason']} ({dominant['basis']})"
