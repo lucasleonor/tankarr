@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
@@ -213,6 +214,84 @@ def test_prepared_rename_failure_keeps_source_and_is_retryable(downloads, monkey
     assert purge_download_recycle(settings, now=far_future)["purged"] == 0
     assert content.read_bytes() == b"original download"
     assert recycle_payload(root, content, 17)["already_retired"] is False
+
+
+def _failing_renameat2(error: int):
+    def fake(*_args):
+        ctypes.set_errno(error)
+        return -1
+
+    return fake
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+@pytest.mark.parametrize(
+    "error", [errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP]
+)
+def test_unsupported_renameat2_falls_back_and_retires(
+    downloads, monkeypatch, kind, error
+):
+    """overlayfs/NFS report EINVAL/ENOSYS where renameat2 rejects
+    RENAME_NOREPLACE; retirement must still succeed via link+unlink for a
+    regular file and via a checked plain rename for a directory."""
+    root, _content, _settings = downloads
+    if kind == "file":
+        content = root / "Book.cbz"
+        content.write_bytes(b"original download")
+    else:
+        content = root / "Pack"
+        content.mkdir()
+        (content / "1.cbz").write_bytes(b"page")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            download_recycle, "_linux_renameat2", lambda: _failing_renameat2(error)
+        )
+        result = recycle_payload(root, content, 17)
+    assert result["already_retired"] is False
+    assert not content.exists()
+    retired = Path(result["path"])
+    if kind == "file":
+        assert retired.read_bytes() == b"original download"
+    else:
+        assert (retired / "1.cbz").read_bytes() == b"page"
+    assert receipt(root, result)[1]["state"] == "committed"
+    retried = recycle_payload(root, content, 17)
+    assert retried["already_retired"] is True
+    assert retried["path"] == result["path"]
+
+
+def test_link_unsupported_falls_back_to_checked_plain_rename(downloads, monkeypatch):
+    root, content, _settings = downloads
+
+    def no_link(*_args, **_kwargs):
+        raise OSError(errno.EPERM, "simulated link refusal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            download_recycle,
+            "_linux_renameat2",
+            lambda: _failing_renameat2(errno.EINVAL),
+        )
+        patch.setattr(download_recycle.os, "link", no_link)
+        result = recycle_payload(root, content, 17)
+    assert result["already_retired"] is False
+    assert not content.exists()
+    assert Path(result["path"]).read_bytes() == b"original download"
+    assert receipt(root, result)[1]["state"] == "committed"
+
+
+def test_renameat2_eexist_still_raises_and_keeps_source(downloads, monkeypatch):
+    root, content, _settings = downloads
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            download_recycle,
+            "_linux_renameat2",
+            lambda: _failing_renameat2(errno.EEXIST),
+        )
+        with pytest.raises(OSError, match="File exists") as failure:
+            recycle_payload(root, content, 17)
+    assert failure.value.errno == errno.EEXIST
+    assert content.read_bytes() == b"original download"
 
 
 @pytest.mark.parametrize("recovery", ["retry", "maintenance"])

@@ -2181,6 +2181,69 @@ async def test_language_review_refusal_without_force_is_unchanged(
     assert Path(str(stored["language_evidence"]["retired_payload"])).exists()
 
 
+class AmbiguousAlreadyOwnedImporter:
+    """A pack whose every file was skipped during automatic selection."""
+
+    async def import_torrent_download(self, job, content, **kwargs):
+        raise TorrentImportAmbiguous(
+            "No useful numbered books remain after the automatic pack decision",
+            skip_decisions=[
+                {"path": "Kamui v01.cbz", "reason": "already_owned"},
+                {"path": "Kamui v02.cbz", "reason": "already_owned"},
+                {"path": "Kamui v03.cbz", "reason": "already_owned"},
+                {"path": "notes.txt", "reason": "unnumbered"},
+            ],
+        )
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_already_owned_refusal_message_lists_skip_reasons(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """R14: when no language basis dominates, the stored refusal message keeps
+    its fixed prefix and appends the skip-reason counts, and the refusal log
+    carries one warning line with those counts."""
+    import logging
+
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, AmbiguousAlreadyOwnedImporter(), tmp_path / "download"
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await manager.import_now(job["id"])
+
+    assert result["status"] == "failed"
+    assert "no unambiguous numbered books remain" in result["message"]
+    assert "skipped: 3 already_owned, 1 unnumbered" in result["message"]
+    stored = database.get_torrent_download(job["id"])
+    assert "already_owned" in stored["message"]
+    text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+    assert "skipped files by reason: 3 already_owned, 1 unnumbered" in text
+
+
+@pytest.mark.asyncio
+async def test_language_basis_refusal_message_is_unchanged(tmp_path: Path):
+    """R14: the dominant-language-basis branch of the stored message is
+    byte-for-byte what it was before skip summaries existed."""
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, ForceAwareReviewingImporter(), tmp_path / "download"
+    )
+
+    result = await manager.import_now(job["id"])
+
+    assert result["status"] == "failed"
+    assert result["message"] == (
+        "Import refused: Release or file name declares another language "
+        "(filename_language) — Import refused: the pages or release language "
+        "conflict with the series language. · payload moved to the recycle bin"
+    )
+    assert "skipped:" not in database.get_torrent_download(job["id"])["message"]
+
+
 def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
