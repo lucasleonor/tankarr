@@ -4153,6 +4153,25 @@ select.input option {
   gap: 4px;
 }
 
+.force-import-select {
+  margin-bottom: 8px;
+}
+
+/* Force-import panel only: the modal needs room for the six-column table, so
+   it is wider than .modal-wide, and the table frame scrolls horizontally
+   instead of crushing the columns on narrow screens. */
+.modal-force-import {
+  max-width: 960px;
+}
+
+.force-import-table {
+  overflow-x: auto;
+}
+
+.force-import-table .table {
+  min-width: 680px;
+}
+
 .queue-coverage {
   margin-top: 5px;
   color: var(--text-muted);
