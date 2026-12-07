@@ -165,3 +165,132 @@ it("shows the replace-existing toggle only for slots already in the library", as
   expect(within(dialog).queryAllByLabelText(/^Replace the existing book for /)).toHaveLength(1);
   expect(within(dialog).queryAllByText(/Already in library/)).toHaveLength(1);
 });
+
+it("select-all toggles every row on and off and keeps submit disabled at zero selected", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-03.cbz");
+  const checkbox = (path: string) => within(dialog).getByLabelText(`Select file ${path}`) as HTMLInputElement;
+  // Both rows start selected: the toggle offers to unselect all.
+  expect(within(dialog).getByRole("button", { name: "Unselect all" })).toBeTruthy();
+  expect(within(dialog).getByText("2 of 2 selected")).toBeTruthy();
+  expect(checkbox("pack/vol-03.cbz").checked).toBe(true);
+  expect(checkbox("pack/vol-04.cbz").checked).toBe(true);
+  expect((within(dialog).getByRole("button", { name: "Force import 2 files" }) as HTMLButtonElement).disabled).toBe(false);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Unselect all" }));
+  expect(checkbox("pack/vol-03.cbz").checked).toBe(false);
+  expect(checkbox("pack/vol-04.cbz").checked).toBe(false);
+  expect(within(dialog).getByText("0 of 2 selected")).toBeTruthy();
+  expect((within(dialog).getByRole("button", { name: "Force import 0 files" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(within(dialog).getByText("Select at least one file to import.")).toBeTruthy();
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Select all" }));
+  expect(checkbox("pack/vol-03.cbz").checked).toBe(true);
+  expect(checkbox("pack/vol-04.cbz").checked).toBe(true);
+  expect(within(dialog).getByText("2 of 2 selected")).toBeTruthy();
+  expect((within(dialog).getByRole("button", { name: "Force import 2 files" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it("replace-all/replace-none toggle every already-owned row and show the replaceable count", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  vi.mocked(api.torrentContents).mockResolvedValue({
+    ...contents,
+    files: [
+      { path: "pack/vol-03.cbz", size: 256, pages: 10, volume: "3", chapter: null, numbered: true, contested: false, already_owned: false },
+      { path: "pack/vol-04.cbz", size: 288, pages: 12, volume: "4", chapter: null, numbered: true, contested: false, already_owned: true },
+      { path: "pack/vol-05.cbz", size: 300, pages: 14, volume: "5", chapter: null, numbered: true, contested: false, already_owned: true },
+    ],
+  });
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-05.cbz");
+  const replaceOf = (path: string) => within(dialog).getByLabelText(`Replace the existing book for ${path}`) as HTMLInputElement;
+  // Only already-owned rows are replaceable, and the count says so.
+  expect(within(dialog).getByText("2 replaceable")).toBeTruthy();
+  expect(within(dialog).queryByLabelText("Replace the existing book for pack/vol-03.cbz")).toBeNull();
+  expect(replaceOf("pack/vol-04.cbz").checked).toBe(false);
+  expect(replaceOf("pack/vol-05.cbz").checked).toBe(false);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Replace all" }));
+  expect(replaceOf("pack/vol-04.cbz").checked).toBe(true);
+  expect(replaceOf("pack/vol-05.cbz").checked).toBe(true);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Replace none" }));
+  expect(replaceOf("pack/vol-04.cbz").checked).toBe(false);
+  expect(replaceOf("pack/vol-05.cbz").checked).toBe(false);
+});
+
+it("warns only while a selected row has replace checked", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-04.cbz");
+  // Nothing selected for replacement yet: no banner.
+  expect(within(dialog).queryByText(/will be replaced/)).toBeNull();
+
+  fireEvent.click(within(dialog).getByLabelText("Replace the existing book for pack/vol-04.cbz"));
+  expect(within(dialog).getByText("1 existing file will be replaced — the current file is moved to the recycle bin, not deleted.")).toBeTruthy();
+
+  // Deselecting the row hides the warning again: only selected rows count.
+  fireEvent.click(within(dialog).getByLabelText("Select file pack/vol-04.cbz"));
+  expect(within(dialog).queryByText(/will be replaced/)).toBeNull();
+
+  fireEvent.click(within(dialog).getByLabelText("Select file pack/vol-04.cbz"));
+  expect(within(dialog).getByText(/will be replaced/)).toBeTruthy();
+  // Unticking replace removes the banner.
+  fireEvent.click(within(dialog).getByLabelText("Replace the existing book for pack/vol-04.cbz"));
+  expect(within(dialog).queryByText(/will be replaced/)).toBeNull();
+});
+
+it("keeps the 'Replace existing' label only in the column header, rows hold the bare checkbox", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-04.cbz");
+  expect(within(dialog).getByRole("columnheader", { name: "Replace existing" })).toBeTruthy();
+  // Exactly one occurrence: the header; row cells no longer repeat the label.
+  expect(within(dialog).queryAllByText("Replace existing")).toHaveLength(1);
+  expect(within(dialog).getByLabelText("Replace the existing book for pack/vol-04.cbz")).toBeTruthy();
+});
+
+it("file select-all still toggles every row next to the replace toggles", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-03.cbz");
+  const checkbox = (path: string) => within(dialog).getByLabelText(`Select file ${path}`) as HTMLInputElement;
+  const replaceOf = (path: string) => within(dialog).getByLabelText(`Replace the existing book for ${path}`) as HTMLInputElement;
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Unselect all" }));
+  expect(checkbox("pack/vol-03.cbz").checked).toBe(false);
+  expect(checkbox("pack/vol-04.cbz").checked).toBe(false);
+  // The per-row replace checkbox stays disabled while its row is unselected.
+  expect(replaceOf("pack/vol-04.cbz").disabled).toBe(true);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Select all" }));
+  expect(checkbox("pack/vol-03.cbz").checked).toBe(true);
+  expect(checkbox("pack/vol-04.cbz").checked).toBe(true);
+  expect(replaceOf("pack/vol-04.cbz").disabled).toBe(false);
+});
+
+it("renders skipped entries with their reason, including in the empty state", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  vi.mocked(api.torrentContents).mockResolvedValue({
+    ...contents,
+    files: [],
+    skipped: [
+      { path: "pack/readme.txt", reason: "No images found in archive" },
+      { path: "pack/cover.jpg", reason: "Not a comic archive" },
+    ],
+  });
+  activity();
+  const dialog = await openForcePanel();
+  // The empty state still says why nothing was importable.
+  expect(await within(dialog).findByText("This release has no importable files")).toBeTruthy();
+  expect(within(dialog).getByText("Skipped files (2)")).toBeTruthy();
+  expect(within(dialog).getByText("pack/readme.txt — No images found in archive")).toBeTruthy();
+  expect(within(dialog).getByText("pack/cover.jpg — Not a comic archive")).toBeTruthy();
+  expect((within(dialog).getByRole("button", { name: "Force import 0 files" }) as HTMLButtonElement).disabled).toBe(true);
+});

@@ -1516,12 +1516,15 @@ class TorrentManager:
         """
 
         job = self.database.get_torrent_download(download_id)
-        content = job.get("content_path")
-        if not content:
+        # The recorded content_path can be stale: a refusal retired the
+        # payload to the recycle bin (R5/D2). Resolve the retained bytes the
+        # same way import_now does, and keep the error when nothing is left.
+        content = self._find_retained_content(job)
+        if content is None:
             raise FileNotFoundError("This release has no completed content yet")
         scan = await asyncio.to_thread(
             self.importer.scan_torrent_content,
-            Path(content),
+            content,
             release_title=str(job.get("title") or ""),
         )
         language = str(job["language"])
@@ -1780,7 +1783,10 @@ class TorrentManager:
                 skip_unnumbered=skip_unnumbered or not confirm_language,
                 selected_paths=selected_paths,
                 assigned=assigned,
-                automatic_decision=not confirm_language,
+                # A force import is an explicit operator decision: it runs in
+                # manual mode, so the importer must not auto-drop files whose
+                # number does not canonicalize or dedup identical copies.
+                automatic_decision=not confirm_language and not force,
                 **force_kwargs,
             )
         except LanguageReviewRequired as exc:
