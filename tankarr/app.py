@@ -4202,6 +4202,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
+            logger.error(
+                "Torrent import endpoint failed for download %s: %s",
+                download_id,
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=500, detail=f"Torrent import failed: {exc}"
             ) from exc
@@ -4231,36 +4237,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=404, detail="Torrent job not found"
             ) from exc
-        root = torrents._find_retained_content(job)
-        if root is None:
-            raise HTTPException(
-                status_code=404, detail="This release has no completed content yet"
-            )
-        requested = Path(path)
-        if requested.is_absolute() or ".." in requested.parts or "\0" in path:
-            raise HTTPException(status_code=400, detail="Invalid file path")
         try:
-            resolved = (root / requested).resolve()
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid file path") from exc
-        if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
-            raise HTTPException(status_code=404, detail="File not found")
-        suffix = resolved.suffix.lower()
-        if suffix in {".cbz", ".zip"}:
+            root = torrents._find_retained_content(job)
+            if root is None:
+                raise HTTPException(
+                    status_code=404, detail="This release has no completed content yet"
+                )
+            requested = Path(path)
+            if requested.is_absolute() or ".." in requested.parts or "\0" in path:
+                raise HTTPException(status_code=400, detail="Invalid file path")
+            try:
+                resolved = (root / requested).resolve()
+            except (OSError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid file path"
+                ) from exc
+            if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
+                raise HTTPException(status_code=404, detail="File not found")
+            suffix = resolved.suffix.lower()
+            if suffix in {".cbz", ".zip"}:
+                return FileResponse(
+                    resolved,
+                    media_type="application/zip",
+                    filename=resolved.name,
+                    headers={"Cache-Control": "no-store"},
+                )
+            media_type = _TORRENT_FILE_INLINE_TYPES.get(suffix)
+            if media_type is None:
+                media_type = mimetypes.guess_type(resolved.name)[0] or (
+                    "application/octet-stream"
+                )
             return FileResponse(
-                resolved,
-                media_type="application/zip",
-                filename=resolved.name,
-                headers={"Cache-Control": "no-store"},
+                resolved, media_type=media_type, headers={"Cache-Control": "no-store"}
             )
-        media_type = _TORRENT_FILE_INLINE_TYPES.get(suffix)
-        if media_type is None:
-            media_type = mimetypes.guess_type(resolved.name)[0] or (
-                "application/octet-stream"
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an unreadable payload is a server fault
+            logger.error(
+                "Serving file %s of torrent download %s failed: %s",
+                redact_secrets(path),
+                download_id,
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                exc_info=True,
             )
-        return FileResponse(
-            resolved, media_type=media_type, headers={"Cache-Control": "no-store"}
-        )
+            raise HTTPException(
+                status_code=500, detail="Unable to serve the torrent file"
+            ) from exc
 
     @app.post("/api/torrents/{download_id}/retry")
     async def retry_torrent_download(download_id: int):
