@@ -4165,28 +4165,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/torrents/{download_id}/import")
     async def import_torrent_download(download_id: int, request: TorrentImportRequest):
+        kwargs = {
+            "confirm_language": request.confirm_language,
+            "skip_unnumbered": request.skip_unnumbered,
+            "selected_paths": (
+                set(request.selected_paths)
+                if request.selected_paths is not None
+                else None
+            ),
+            "assigned": {
+                book.path: {"volume": book.volume, "chapter": book.chapter}
+                for book in request.assigned or []
+            }
+            or None,
+            "force": request.force,
+            "replace_paths": (
+                set(request.replace_paths)
+                if request.replace_paths is not None
+                else None
+            ),
+        }
         try:
-            download = await torrents.import_now(
-                download_id,
-                confirm_language=request.confirm_language,
-                skip_unnumbered=request.skip_unnumbered,
-                selected_paths=(
-                    set(request.selected_paths)
-                    if request.selected_paths is not None
-                    else None
-                ),
-                assigned={
-                    book.path: {"volume": book.volume, "chapter": book.chapter}
-                    for book in request.assigned or []
-                }
-                or None,
-                force=request.force,
-                replace_paths=(
-                    set(request.replace_paths)
-                    if request.replace_paths is not None
-                    else None
-                ),
-            )
+            if request.force:
+                # A force import can take minutes on a big pack: run it in the
+                # background and answer with the queued job right away.
+                download = torrents.queue_import(download_id, **kwargs)
+            else:
+                download = await torrents.import_now(download_id, **kwargs)
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(
@@ -4200,6 +4205,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=500, detail=f"Torrent import failed: {exc}"
             ) from exc
+
+    # Content types for serving one retained file of a download; archives are
+    # offered as downloads, images and PDFs render inline in the browser.
+    _TORRENT_FILE_INLINE_TYPES = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".avif": "image/avif",
+        ".bmp": "image/bmp",
+        ".pdf": "application/pdf",
+    }
+
+    @app.get("/api/torrents/{download_id}/file")
+    async def torrent_download_file(
+        download_id: int, path: str = Query(..., min_length=1, max_length=1000)
+    ):
+        """Stream one file of a retained payload, confined inside its root."""
+
+        try:
+            job = await run_api_blocking(database.get_torrent_download, download_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail="Torrent job not found"
+            ) from exc
+        root = torrents._find_retained_content(job)
+        if root is None:
+            raise HTTPException(
+                status_code=404, detail="This release has no completed content yet"
+            )
+        requested = Path(path)
+        if requested.is_absolute() or ".." in requested.parts or "\0" in path:
+            raise HTTPException(status_code=400, detail="Invalid file path")
+        try:
+            resolved = (root / requested).resolve()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid file path") from exc
+        if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        suffix = resolved.suffix.lower()
+        if suffix in {".cbz", ".zip"}:
+            return FileResponse(
+                resolved,
+                media_type="application/zip",
+                filename=resolved.name,
+                headers={"Cache-Control": "no-store"},
+            )
+        media_type = _TORRENT_FILE_INLINE_TYPES.get(suffix)
+        if media_type is None:
+            media_type = mimetypes.guess_type(resolved.name)[0] or (
+                "application/octet-stream"
+            )
+        return FileResponse(
+            resolved, media_type=media_type, headers={"Cache-Control": "no-store"}
+        )
 
     @app.post("/api/torrents/{download_id}/retry")
     async def retry_torrent_download(download_id: int):

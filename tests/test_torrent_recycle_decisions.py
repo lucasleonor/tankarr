@@ -93,8 +93,11 @@ async def test_successful_partial_pack_persists_import_and_skip_decisions(tmp_pa
 
     manager.importer = PartialImporter()
     result = await manager._import(job, {}, confirm_language=False)
-    assert result["status"] == "imported"
-    assert "Imported 1" in result["message"] and "skipped 14" in result["message"]
+    # Some selected files did not land: partial, not failed — the row stays
+    # actionable and the payload is retained for a later force import.
+    assert result["status"] == "partial"
+    assert result["message"] == "Imported 1 of 16 books"
+    assert result["imported_paths"] == ["library/v12.cbz"]
     assert result["language_evidence"]["import_decisions"] == {
         "imported_paths": ["library/v12.cbz"],
         "already_owned_paths": ["v01.cbz"],
