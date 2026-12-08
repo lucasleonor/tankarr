@@ -2423,9 +2423,8 @@ async def test_language_review_refusal_message_is_unchanged(tmp_path: Path):
 def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """R12/D10 wire contract: POST /api/torrents/{id}/import accepts ``force``
-    and ``replace_paths``. A force request is handed to ``queue_import`` (it
-    runs in the background); a plain request goes to ``import_now``."""
+    """POST /api/torrents/{id}/import accepts ``force`` and ``replace_paths``;
+    every request — force or not — is awaited through ``import_now``."""
     settings = Settings(
         data_dir=tmp_path / "data",
         library_dir=tmp_path / "library",
@@ -2441,18 +2440,12 @@ def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
     database.update_torrent_download(job["id"], status="failed")
 
     calls: list[dict] = []
-    queued: list[dict] = []
 
     async def fake_import_now(self, download_id, **kwargs):
         calls.append({"download_id": download_id, **kwargs})
         return database.get_torrent_download(download_id)
 
-    def fake_queue_import(self, download_id, **kwargs):
-        queued.append({"download_id": download_id, **kwargs})
-        return database.get_torrent_download(download_id)
-
     monkeypatch.setattr(TorrentManager, "import_now", fake_import_now)
-    monkeypatch.setattr(TorrentManager, "queue_import", fake_queue_import)
 
     with TestClient(create_app(settings)) as client:
         forced = client.post(
@@ -2470,13 +2463,14 @@ def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
 
     assert forced.status_code == 200, forced.text
     assert plain.status_code == 200, plain.text
-    assert len(queued) == 1 and len(calls) == 1
-    assert queued[0]["download_id"] == job["id"]
-    assert queued[0]["force"] is True
-    assert set(queued[0]["replace_paths"]) == {"Kamui v01.cbz"}
-    assert queued[0]["selected_paths"] == {"Kamui v01.cbz"}
-    assert calls[0]["force"] is False
+    assert len(calls) == 2
+    assert calls[0]["download_id"] == job["id"]
+    assert calls[0]["force"] is True
     assert set(calls[0]["replace_paths"]) == {"Kamui v01.cbz"}
+    assert calls[0]["selected_paths"] == {"Kamui v01.cbz"}
+    assert calls[1]["download_id"] == job["id"]
+    assert calls[1]["force"] is False
+    assert set(calls[1]["replace_paths"]) == {"Kamui v01.cbz"}
 
 
 class PartialResultImporter:
@@ -2687,23 +2681,11 @@ async def test_unexpected_import_error_marks_the_job_failed_and_reraises(
 
 
 @pytest.mark.asyncio
-async def test_queue_import_rejects_a_status_that_cannot_be_imported(tmp_path: Path):
-    database, _qbit, manager, job = _completed_manager(
-        tmp_path, SuccessfulImporter(), tmp_path / "download"
-    )
-    database.update_torrent_download(job["id"], status="imported")
-
-    with pytest.raises(ValueError, match="can be imported"):
-        manager.queue_import(job["id"])
-    assert job["id"] not in manager._import_tasks
-
-
-@pytest.mark.asyncio
-async def test_import_endpoint_with_force_queues_the_import_and_returns_at_once(
+async def test_import_endpoint_with_force_awaits_the_import_synchronously(
     tmp_path: Path,
 ):
-    """POST /api/torrents/{id}/import with force answers immediately with the
-    queued job; the stored background task finishes the import."""
+    """POST /api/torrents/{id}/import with force runs the import inline: the
+    response already carries the final job state and nothing is queued."""
     import httpx
 
     settings = Settings(
@@ -2743,11 +2725,10 @@ async def test_import_endpoint_with_force_queues_the_import_and_returns_at_once(
         )
 
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "importing"
-    task = manager._import_tasks[job["id"]]
-    await asyncio.wait_for(task, 5)
+    assert response.json()["status"] == "imported"
     stored = database.get_torrent_download(job["id"])
     assert stored["status"] == "imported"
+    assert not hasattr(manager, "_import_tasks")
 
 
 @pytest.mark.asyncio

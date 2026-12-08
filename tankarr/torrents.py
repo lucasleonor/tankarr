@@ -89,9 +89,6 @@ class TorrentManager:
         self.internet_archive = internet_archive
         # Direct downloads Tankarr performs itself, by job id.
         self._direct_tasks: dict[int, asyncio.Task[None]] = {}
-        # Background imports started by queue_import, by job id, so the
-        # tasks are not garbage-collected before they finish.
-        self._import_tasks: dict[int, asyncio.Task[None]] = {}
         self.task: asyncio.Task[None] | None = None
         self._stopping = False
         self.last_poll_at: str | None = None
@@ -160,12 +157,10 @@ class TorrentManager:
                 self.task = None
         finally:
             tasks = list(self._direct_tasks.values())
-            tasks += list(self._import_tasks.values())
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._direct_tasks.clear()
-            self._import_tasks.clear()
 
     async def _run(self) -> None:
         while True:
@@ -1343,16 +1338,13 @@ class TorrentManager:
         assigned: dict[str, dict[str, Any]] | None = None,
         force: bool = False,
         replace_paths: set[str] | None = None,
-        _from_queue: bool = False,
     ) -> dict[str, Any]:
         self.service.assert_mutations_allowed()
         async with self._operation_lock:
             job = self.database.get_torrent_download(download_id)
-            allowed = {"completed", "review", "failed", "partial"}
-            if _from_queue:
-                # queue_import already set this status before spawning us.
-                allowed.add("importing")
-            if job["status"] not in allowed:
+            # "importing" is not allowed: an import already in flight raises
+            # here (the endpoint answers 409), which is the double-submit guard.
+            if job["status"] not in {"completed", "review", "failed", "partial"}:
                 raise ValueError(
                     "Only completed, review, failed or partial downloads can be imported"
                 )
@@ -1416,93 +1408,6 @@ class TorrentManager:
                 force=force,
                 replace_paths=replace_paths,
             )
-
-    def queue_import(
-        self,
-        download_id: int,
-        *,
-        confirm_language: bool = False,
-        skip_unnumbered: bool = False,
-        selected_paths: set[str] | None = None,
-        assigned: dict[str, dict[str, Any]] | None = None,
-        force: bool = False,
-        replace_paths: set[str] | None = None,
-    ) -> dict[str, Any]:
-        """Start an import in the background and return the job at once.
-
-        The same guards as ``import_now`` run synchronously (status, payload);
-        the import itself runs in a stored asyncio task so the API answers
-        immediately and the row's polling shows importing -> imported/failed.
-        """
-        self.service.assert_mutations_allowed()
-        job = self.database.get_torrent_download(download_id)
-        if job["status"] not in {"completed", "review", "failed", "partial"}:
-            raise ValueError(
-                "Only completed, review, failed or partial downloads can be imported"
-            )
-        if self._is_direct(job):
-            content = Path(str(job.get("content_path") or ""))
-            if not str(job.get("content_path") or "") or not content.exists():
-                raise FileNotFoundError(
-                    "The downloaded file is gone; Retry fetches it again"
-                )
-        elif (
-            self._find_retained_content(job) is None
-            and str(job.get("protocol") or "torrent") != "usenet"
-            and str(job.get("qbit_state") or "").casefold() == "removed"
-        ):
-            # No retained bytes and no client entry: import_now could only fail.
-            raise FileNotFoundError(
-                "The downloaded payload is gone: neither the download client, the "
-                "retained payload nor the recycle bin holds it anymore; Retry fetches "
-                "it again"
-            )
-        job_id = int(download_id)
-        current = self._import_tasks.get(job_id)
-        if current is not None and not current.done():
-            return self.database.get_torrent_download(job_id)
-        job = self.database.update_torrent_download(
-            job_id, status="importing", message="Import queued"
-        )
-        kwargs = {
-            "confirm_language": confirm_language,
-            "skip_unnumbered": skip_unnumbered,
-            "selected_paths": selected_paths,
-            "assigned": assigned,
-            "force": force,
-            "replace_paths": replace_paths,
-        }
-        self._import_tasks[job_id] = asyncio.create_task(
-            self._run_queued_import(job_id, kwargs), name=f"tankarr-import-{job_id}"
-        )
-        logger.info(
-            "Queued import of download %s (%s)",
-            job_id,
-            redact_secrets(str(job.get("title") or "")),
-        )
-        return job
-
-    async def _run_queued_import(
-        self, download_id: int, kwargs: dict[str, Any]
-    ) -> None:
-        try:
-            await self.import_now(download_id, _from_queue=True, **kwargs)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - the job records its failure
-            logger.error(
-                "Queued import of download %s failed: %s",
-                download_id,
-                redact_secrets(f"{type(exc).__name__}: {exc}"),
-                exc_info=True,
-            )
-            self.database.update_torrent_download(
-                download_id,
-                status="failed",
-                message=redact_secrets(f"{type(exc).__name__}: {exc}")[:500],
-            )
-        finally:
-            self._import_tasks.pop(download_id, None)
 
     def _edition_conflict(self, job: dict[str, Any]) -> str | None:
         """Refuse loose chapters when an explicitly book-based collection owns books.

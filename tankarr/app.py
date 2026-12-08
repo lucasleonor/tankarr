@@ -4186,12 +4186,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         }
         try:
-            if request.force:
-                # A force import can take minutes on a big pack: run it in the
-                # background and answer with the queued job right away.
-                download = torrents.queue_import(download_id, **kwargs)
-            else:
-                download = await torrents.import_now(download_id, **kwargs)
+            # The job stays synchronous from the backend's perspective; the UI
+            # fires the request in the background so it stays usable while a
+            # big force import runs.
+            download = await torrents.import_now(download_id, **kwargs)
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(
