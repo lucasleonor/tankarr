@@ -490,14 +490,22 @@ class TorrentManager:
             result = purge_recycled_payload(root, resolved)
         except (OSError, ValueError) as exc:
             logger.warning(
-                "Could not purge the retired payload of job %s: %s", job["id"], exc
+                "Could not purge the retired payload of job %s: %s",
+                job["id"],
+                redact_secrets(str(exc)),
             )
             return False
         if result["errors"]:
             logger.warning(
                 "Retired payload purge of job %s reported: %s",
                 job["id"],
-                "; ".join(result["errors"]),
+                redact_secrets("; ".join(result["errors"])),
+            )
+        if result["purged"]:
+            logger.debug(
+                "Purged retired payload of job %s: %s",
+                job["id"],
+                redact_secrets(str(resolved)),
             )
         return bool(result["purged"])
 
@@ -1467,6 +1475,11 @@ class TorrentManager:
         self._import_tasks[job_id] = asyncio.create_task(
             self._run_queued_import(job_id, kwargs), name=f"tankarr-import-{job_id}"
         )
+        logger.info(
+            "Queued import of download %s (%s)",
+            job_id,
+            redact_secrets(str(job.get("title") or "")),
+        )
         return job
 
     async def _run_queued_import(
@@ -1477,6 +1490,12 @@ class TorrentManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - the job records its failure
+            logger.error(
+                "Queued import of download %s failed: %s",
+                download_id,
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                exc_info=True,
+            )
             self.database.update_torrent_download(
                 download_id,
                 status="failed",
@@ -1690,6 +1709,14 @@ class TorrentManager:
         # the payload stays retained so the rest can still be force-imported.
         partial = bool(already_owned or extra_decisions)
         total_books = imported_books + already_owned + len(extra_decisions)
+        logger.info(
+            "Imported %d book(s) for %s (%d already owned, %d other skipped%s)",
+            imported_books,
+            redact_secrets(str(job.get("title") or "")),
+            already_owned,
+            len(extra_decisions),
+            ", forced" if force else "",
+        )
         updated = self.database.update_torrent_download(
             job["id"],
             status="partial" if partial else "imported",

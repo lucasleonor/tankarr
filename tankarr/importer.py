@@ -40,6 +40,7 @@ from tankarr.language_audit import (
     corroborate_release_language,
 )
 from tankarr.page_order import restore_cover_first
+from tankarr.redaction import redact_secrets
 from tankarr.service import (
     LOCAL_CONTENT_FINGERPRINT_VERSION,
     ExternalImportConflict,
@@ -1838,9 +1839,37 @@ class LibraryImporter:
         root = Path(scan["root"])
         items = list(scan["items"])
         skip_decisions = list(scan["skipped"])
+        release_title = redact_secrets(str(job.get("title") or ""))
+        logger.info("Torrent import started for release %s", release_title)
+        logger.debug(
+            "Scan of %s found %d item(s), %d skipped",
+            release_title,
+            len(items),
+            len(skip_decisions),
+        )
+
+        def note_skip(path: str, reason: str, detail: str | None = None) -> None:
+            decision: dict[str, Any] = {"path": path, "reason": reason}
+            if detail is not None:
+                decision["detail"] = detail
+            skip_decisions.append(decision)
+            logger.debug(
+                "Skipped %s in %s: %s%s",
+                redact_secrets(path),
+                release_title,
+                reason,
+                f" ({redact_secrets(detail)})" if detail else "",
+            )
+
         manual_language = bool(confirm_language and not automatic_decision)
         if selected_paths is not None:
             items = [item for item in items if str(item["path"]) in selected_paths]
+            logger.debug(
+                "selected_paths applied to %s: %d of %d item(s) kept",
+                release_title,
+                len(items),
+                len(scan["items"]),
+            )
             if not items:
                 raise TorrentImportAmbiguous("No file in this release was selected")
         for item in items:
@@ -1855,6 +1884,13 @@ class LibraryImporter:
                 continue
             item["volume"] = volume or None
             item["chapter"] = chapter or None
+            logger.debug(
+                "Assigned %s of %s to volume=%s chapter=%s",
+                redact_secrets(str(item["path"])),
+                release_title,
+                item["volume"],
+                item["chapter"],
+            )
         manga = self.database.get_manga(str(job["manga_id"]))
         language = str(job["language"])
         provider_source = str(job.get("source") or "").casefold()
@@ -1894,20 +1930,17 @@ class LibraryImporter:
             # A pack can bundle other works with no number of their own; the
             # operator asked to take only the books this release identifies.
             skipped = {id(item) for item in missing}
-            skip_decisions.extend(
-                {"path": str(item["path"]), "reason": "unnumbered"} for item in missing
-            )
+            for item in missing:
+                note_skip(str(item["path"]), "unnumbered")
             items = [item for item in items if id(item) not in skipped]
             missing = []
         if missing:
             names = ", ".join(str(item["path"]) for item in missing[:3])
+            for item in missing:
+                note_skip(str(item["path"]), "unnumbered")
             raise TorrentImportAmbiguous(
                 f"Cannot derive a volume or chapter number for: {names}",
-                skip_decisions=skip_decisions
-                + [
-                    {"path": str(item["path"]), "reason": "unnumbered"}
-                    for item in missing
-                ],
+                skip_decisions=skip_decisions,
             )
 
         # A persisted picker choice can outlive the state it was based on, and
@@ -1939,9 +1972,7 @@ class LibraryImporter:
                     else item.get("volume")
                 )
                 if canonical_label(number) is None:
-                    skip_decisions.append(
-                        {"path": str(item["path"]), "reason": "ambiguous_numbering"}
-                    )
+                    note_skip(str(item["path"]), "ambiguous_numbering")
                 else:
                     numbered.append(item)
             items = numbered
@@ -1967,9 +1998,8 @@ class LibraryImporter:
                 importable_items.append(item)
         items = importable_items
         already_owned_paths = [str(item["path"]) for item in already_owned_items]
-        skip_decisions.extend(
-            {"path": path, "reason": "already_owned"} for path in already_owned_paths
-        )
+        for path in already_owned_paths:
+            note_skip(path, "already_owned")
 
         if automatic_decision:
             groups: dict[str, list[dict]] = {}
@@ -1995,15 +2025,11 @@ class LibraryImporter:
                     same_bytes = len(set(digests)) == 1
                 if same_bytes:
                     items.append(candidates[0])
-                skip_decisions.extend(
-                    {
-                        "path": str(item["path"]),
-                        "reason": "identical_copy"
-                        if same_bytes
-                        else "ambiguous_editions",
-                    }
-                    for item in (candidates[1:] if same_bytes else candidates)
-                )
+                for item in candidates[1:] if same_bytes else candidates:
+                    note_skip(
+                        str(item["path"]),
+                        "identical_copy" if same_bytes else "ambiguous_editions",
+                    )
 
         language_evidence = {
             "provider": {
@@ -2021,6 +2047,9 @@ class LibraryImporter:
             "verdict": "confirmed",
         }
         if not items:
+            logger.debug(
+                "No importable items remain in %s after selection", release_title
+            )
             if automatic_decision:
                 raise TorrentImportAmbiguous(
                     "No useful numbered books remain after the automatic pack decision",
@@ -2074,6 +2103,13 @@ class LibraryImporter:
                     progress=(index - 1) / (2 * len(items)),
                     message=f"Preparing book {index} of {len(items)}",
                 )
+                logger.debug(
+                    "Preparing %s of %s as volume=%s chapter=%s",
+                    redact_secrets(str(item["path"])),
+                    release_title,
+                    item.get("volume"),
+                    item.get("chapter"),
+                )
                 archive_source = self._confined_source(root, str(item["path"]))
                 pages = await asyncio.to_thread(
                     self._extract_pages,
@@ -2109,6 +2145,16 @@ class LibraryImporter:
                         ),
                     }
                 audits.append({"path": str(item["path"]), **audit})
+                decision = audit.get("automatic_decision") or audit
+                logger.debug(
+                    "File %s of %s: OCR verdict=%s basis=%s reason=%s (sampled %s page(s))",
+                    redact_secrets(str(item["path"])),
+                    release_title,
+                    decision.get("verdict"),
+                    decision.get("basis"),
+                    redact_secrets(str(decision.get("reason") or "")),
+                    decision.get("sampled_pages", audit.get("sampled_pages")),
+                )
                 chapter_title = (
                     f"Chapter {item['chapter']}"
                     if item.get("chapter")
@@ -2196,18 +2242,20 @@ class LibraryImporter:
                     if not automatic_decision:
                         raise
                     original_path = item["source_path"]
-                    skip_decisions.append(
-                        {
-                            "path": original_path,
-                            "reason": "owned_conflict",
-                            "detail": str(exc),
-                        }
-                    )
+                    note_skip(original_path, "owned_conflict", detail=str(exc))
                     already_owned_paths.append(original_path)
                     already_owned_items.append({"path": original_path})
                     continue
                 paths.append(str(result["path"]))
                 reused += int(bool(result.get("reused")))
+                logger.debug(
+                    "Published %s of %s as %s (reused=%s, replace=%s)",
+                    redact_secrets(str(item["source_path"])),
+                    release_title,
+                    redact_secrets(str(result["path"])),
+                    bool(result.get("reused")),
+                    bool(publish_kwargs),
+                )
                 # Persist each book as it lands: the operator can see which of
                 # a ten-volume pack are already in the library.
                 self._report_torrent_progress(
@@ -2223,6 +2271,15 @@ class LibraryImporter:
                 skip_decisions=skip_decisions,
             )
         alignment = await self.service.reconcile_komga_library()
+        logger.info(
+            "Torrent import of %s finished: %d book(s) published, %d already owned, "
+            "%d skipped%s",
+            release_title,
+            len(paths),
+            len(already_owned_items),
+            len(skip_decisions),
+            ", forced" if force else "",
+        )
         return {
             "books": len(paths),
             "paths": paths,
