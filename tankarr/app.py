@@ -4180,6 +4180,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     for book in request.assigned or []
                 }
                 or None,
+                force=request.force,
+                replace_paths=(
+                    set(request.replace_paths)
+                    if request.replace_paths is not None
+                    else None
+                ),
             )
             return _public_torrent_download(download, settings)
         except KeyError as exc:

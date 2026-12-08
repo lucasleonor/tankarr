@@ -1813,6 +1813,8 @@ class LibraryImporter:
         selected_paths: set[str] | None = None,
         assigned: dict[str, dict[str, Any]] | None = None,
         automatic_decision: bool = False,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         """Normalize, OCR-audit, and attach one completed torrent release.
 
@@ -1821,6 +1823,13 @@ class LibraryImporter:
         and picking between them is a judgement Tankarr must not make on its
         own; when the choice is given, it is obeyed exactly. Automatic decisions
         skip ambiguous slots while retaining useful books elsewhere in a pack.
+
+        ``force`` is the operator's explicit decision to import anyway: it
+        implies a manual decision and skips the ``LanguageReviewRequired``
+        raise even for ``refused`` verdicts, recording ``forced: true`` in the
+        evidence while keeping the per-file verdicts. ``replace_paths`` lists
+        the selected files (by relative path) that may replace the book already
+        owning their slot; those are published with ``replace=True``.
         """
 
         scan = self.scan_torrent_content(
@@ -1944,11 +1953,15 @@ class LibraryImporter:
             and chapter.get("provider") != "assembled"
             and (chapter.get("volume") or chapter.get("chapter"))
         }
+        # The operator explicitly allowed these files to replace the book
+        # already owning their slot: they stay importable and are
+        # published with replace=True instead of being skipped.
+        replace_set = {str(path) for path in replace_paths} if replace_paths else set()
         already_owned_items: list[dict[str, Any]] = []
         importable_items: list[dict[str, Any]] = []
         for item in items:
             identity = identity_for(item)
-            if identity in owned_identities:
+            if identity in owned_identities and str(item["path"]) not in replace_set:
                 already_owned_items.append(item)
             else:
                 importable_items.append(item)
@@ -2020,6 +2033,8 @@ class LibraryImporter:
                     f"Skipped {len(already_owned_items)} book(s) already in the library"
                 ),
             )
+            if force:
+                language_evidence["forced"] = True
             return {
                 "books": 0,
                 "paths": [],
@@ -2129,36 +2144,53 @@ class LibraryImporter:
             if automatic_decision:
                 audits = corroborate_release_language(audits)
             language_evidence["ocr"] = audits
-            hard_refusal = manual_language and any(
+            # A forced import implies a manual decision and never raises here,
+            # not even for refused verdicts (R1/R2); the per-file verdicts stay
+            # in the evidence next to the top-level forced flag.
+            manual_decision = manual_language or force
+            hard_refusal = manual_decision and any(
                 audit.get("automatic_decision", {}).get("verdict") == "refused"
                 for audit in audits
             )
-            if hard_refusal or (
-                not manual_language
-                and any(
-                    (
-                        audit.get("automatic_decision", {})
-                        if automatic_decision
-                        else audit
-                    ).get("verdict")
-                    != "confirmed"
-                    for audit in audits
+            if not force and (
+                hard_refusal
+                or (
+                    not manual_decision
+                    and any(
+                        (
+                            audit.get("automatic_decision", {})
+                            if automatic_decision
+                            else audit
+                        ).get("verdict")
+                        != "confirmed"
+                        for audit in audits
+                    )
                 )
             ):
                 language_evidence["verdict"] = "review"
                 raise LanguageReviewRequired(language_evidence)
             language_evidence["verdict"] = "confirmed"
+            if force:
+                language_evidence["forced"] = True
 
             paths: list[str] = []
             reused = 0
             for index, item in enumerate(prepared, start=1):
                 try:
+                    # replace defaults off in the service; only forward it for
+                    # the files the operator explicitly listed.
+                    publish_kwargs: dict[str, Any] = (
+                        {"replace": True}
+                        if str(item["source_path"]) in replace_set
+                        else {}
+                    )
                     result = await self.service.publish_external_import(
                         str(job["manga_id"]),
                         item["chapter"],
                         item["cbz_path"],
                         item["archive_sha256"],
                         item["content_sha256"],
+                        **publish_kwargs,
                     )
                 except ExternalImportConflict as exc:
                     if not automatic_decision:
