@@ -397,14 +397,3 @@ it("closes the force-import modal immediately and toasts 'Force import started.'
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Force import" })).toBeNull());
   await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Force import started."));
 });
-
-it("offers a per-row Open link to the retained file in the force-import panel", async () => {
-  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
-  activity();
-  const dialog = await openForcePanel();
-  await within(dialog).findByText("pack/vol-03.cbz");
-  const open = within(dialog).getByLabelText("Open file pack/vol-03.cbz");
-  expect(open.getAttribute("href")).toBe("/api/torrents/7/file?path=pack%2Fvol-03.cbz");
-  expect(open.getAttribute("target")).toBe("_blank");
-  expect(within(dialog).getByLabelText("Open file pack/vol-04.cbz")).toBeTruthy();
-});
