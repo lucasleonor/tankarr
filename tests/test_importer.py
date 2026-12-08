@@ -1824,11 +1824,12 @@ class ReplaceRecordingService:
 
 @pytest.mark.asyncio
 async def test_replace_paths_replaces_only_the_listed_owned_slots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     """R12: a file listed in ``replace_paths`` reaches
     ``publish_external_import(..., replace=True)`` even though its slot is
     already owned; owned files not listed there are still skipped."""
+    import logging
 
     async def run_inline(function, *args, **kwargs):
         return function(*args, **kwargs)
@@ -1883,14 +1884,15 @@ async def test_replace_paths_replaces_only_the_listed_owned_slots(
         make_volume_zip(content / name)
     job = database.create_torrent_download("kamui", _kamui_torrent_release())
 
-    result = await importer.import_torrent_download(
-        job,
-        content,
-        confirm_language=True,
-        selected_paths={"Kamui v01.cbz", "Kamui v02.cbz", "Kamui v03.cbz"},
-        replace_paths={"Kamui v01.cbz"},
-        force=True,
-    )
+    with caplog.at_level(logging.DEBUG):
+        result = await importer.import_torrent_download(
+            job,
+            content,
+            confirm_language=True,
+            selected_paths={"Kamui v01.cbz", "Kamui v02.cbz", "Kamui v03.cbz"},
+            replace_paths={"Kamui v01.cbz"},
+            force=True,
+        )
 
     assert result["books"] == 2
     assert result["already_owned"] == 1
@@ -1899,3 +1901,23 @@ async def test_replace_paths_replaces_only_the_listed_owned_slots(
         (call["chapter"]["volume"], call["replace"]) for call in service.publish_calls
     )
     assert published == [("1", True), ("3", False)]
+    # Decision points are visible in the log: per-file OCR verdict, the skip
+    # line for the owned file, the per-book publish line, and the release
+    # start/finish at info.
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    )
+    assert "OCR verdict=confirmed" in debug_text
+    assert "Skipped Kamui v02.cbz" in debug_text
+    assert "already_owned" in debug_text
+    assert "Published Kamui v01.cbz" in debug_text
+    assert "replace=True" in debug_text
+    info_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    )
+    assert "Torrent import started for release" in info_text
+    assert "finished: 2 book(s) published, 1 already owned, 1 skipped" in info_text

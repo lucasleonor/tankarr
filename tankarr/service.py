@@ -1062,6 +1062,12 @@ class TankarrService:
             # The operator explicitly chose this file to replace the owned
             # book (R12): retire the old file to the recycle bin with a
             # receipt — the assembly-upgrade pattern, never a delete.
+            logger.info(
+                "Replacing owned book volume=%s chapter=%s of series %s with the operator-selected file",
+                existing.get("volume"),
+                existing.get("chapter"),
+                manga["id"],
+            )
             return self._replace_assembled_import_locked(
                 manga,
                 existing,

@@ -2064,18 +2064,28 @@ def _completed_manager(tmp_path: Path, importer, content: Path):
 
 @pytest.mark.asyncio
 async def test_force_import_past_language_review_records_forced_evidence(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
     """R1/R2: an explicit force imports a release the automatic audit refused,
     and the stored evidence keeps the original verdicts plus ``forced: true``."""
+    import logging
+
     importer = ForceAwareReviewingImporter()
     database, _qbit, manager, job = _completed_manager(
         tmp_path, importer, tmp_path / "download"
     )
 
-    result = await manager.import_now(job["id"], force=True)
+    with caplog.at_level(logging.INFO):
+        result = await manager.import_now(job["id"], force=True)
 
     assert result["status"] == "imported"
+    info_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    )
+    assert "Imported 1 book(s) for" in info_text
+    assert "forced" in info_text
     assert importer.calls[0]["force"] is True
     stored = database.get_torrent_download(job["id"])
     assert stored["status"] == "imported"
@@ -2786,8 +2796,10 @@ async def test_queue_import_returns_at_once_and_the_background_task_completes(
 
 @pytest.mark.asyncio
 async def test_queue_import_marks_the_job_failed_when_the_import_raises(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
+    import logging
+
     class ExplodingImporter:
         async def import_torrent_download(self, *args, **kwargs):
             raise RuntimeError("boom")
@@ -2796,14 +2808,65 @@ async def test_queue_import_marks_the_job_failed_when_the_import_raises(
         tmp_path, ExplodingImporter(), tmp_path / "download"
     )
 
-    result = manager.queue_import(job["id"])
+    with caplog.at_level(logging.DEBUG):
+        result = manager.queue_import(job["id"])
 
-    assert result["status"] == "importing"
-    task = manager._import_tasks[job["id"]]
-    await asyncio.wait_for(task, 5)
+        assert result["status"] == "importing"
+        task = manager._import_tasks[job["id"]]
+        await asyncio.wait_for(task, 5)
+
     stored = database.get_torrent_download(job["id"])
     assert stored["status"] == "failed"
     assert "boom" in stored["message"]
+    # The background task's failure is an ERROR with a traceback, and the
+    # queueing itself is an INFO lifecycle line.
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.exc_info
+    ]
+    assert any("boom" in record.getMessage() for record in errors)
+    assert any(
+        "Queued import of download" in record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    )
+
+
+@pytest.mark.asyncio
+async def test_unexpected_import_error_is_logged_and_marks_the_job_failed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """An unexpected importer exception leaves a redacted ERROR line with a
+    traceback in the log and sets the job status to failed."""
+    import logging
+
+    class ExplodingImporter:
+        async def import_torrent_download(self, *args, **kwargs):
+            raise RuntimeError("boom https://sabnzbd.example/api?apikey=hunter2")
+
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, ExplodingImporter(), tmp_path / "download"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(RuntimeError):
+            await manager.import_now(job["id"])
+
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "failed"
+    assert "boom" in stored["message"]
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.exc_info
+    ]
+    assert errors
+    text = "\n".join(record.getMessage() for record in errors)
+    assert "boom" in text
+    # The exception message is redacted before it reaches the log.
+    assert "[redacted]" in text
+    assert "hunter2" not in text
 
 
 @pytest.mark.asyncio
@@ -2868,3 +2931,65 @@ async def test_import_endpoint_with_force_queues_the_import_and_returns_at_once(
     await asyncio.wait_for(task, 5)
     stored = database.get_torrent_download(job["id"])
     assert stored["status"] == "imported"
+
+
+@pytest.mark.asyncio
+async def test_import_endpoint_logs_an_unexpected_failure_as_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """POST /api/torrents/{id}/import: an unexpected importer error is logged
+    (redacted, with traceback) before the 500 response is raised."""
+    import logging
+
+    import httpx
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+        torrent_poll_interval_seconds=300,
+    )
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    content = tmp_path / "download"
+    content.mkdir()
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"], status="completed", content_path=str(content)
+    )
+
+    class ExplodingImporter:
+        async def import_torrent_download(self, *args, **kwargs):
+            raise RuntimeError("kaput https://sabnzbd.example/api?apikey=hunter2")
+
+    app = create_app(settings)
+    manager = app.state.torrents
+    manager.importer = ExplodingImporter()
+    manager.qbittorrent = FakeQBitTorrent(content)
+    manager.qbittorrent.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+
+    with caplog.at_level(logging.DEBUG):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(f"/api/torrents/{job['id']}/import", json={})
+
+    assert response.status_code == 500, response.text
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.exc_info
+    ]
+    assert errors
+    text = "\n".join(record.getMessage() for record in errors)
+    assert "kaput" in text
+    assert "[redacted]" in text
+    assert "hunter2" not in text

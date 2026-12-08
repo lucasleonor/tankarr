@@ -12,6 +12,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -23,6 +24,8 @@ from typing import Any
 
 from tankarr.archive import _linux_renameat2
 from tankarr.config import Settings
+
+logger = logging.getLogger(__name__)
 
 BIN_NAME = ".tankarr-download-recycle"
 MARKER_NAME = "owner.json"
@@ -232,6 +235,10 @@ def _checked_plain_rename(
 ) -> None:
     """Plain rename guarded by an existence check, for filesystems where both
     renameat2(RENAME_NOREPLACE) and hard links are unavailable."""
+    logger.debug(
+        "renameat2 no-replace unavailable; using a checked plain rename of %s",
+        target,
+    )
     try:
         os.stat(target, dir_fd=recycle_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -255,6 +262,9 @@ def _rename_payload(parent_fd: int, source: str, recycle_fd: int, target: str) -
     # overlayfs and NFS report EINVAL where renameat2(RENAME_NOREPLACE) is
     # unsupported; mirror archive.publish_without_overwrite and fall back to
     # link+unlink for regular files, or a checked plain rename otherwise.
+    logger.debug(
+        "renameat2 no-replace returned errno %s; falling back for %s", error, target
+    )
     info = os.stat(source, dir_fd=parent_fd, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         _checked_plain_rename(parent_fd, source, recycle_fd, target)
@@ -270,8 +280,14 @@ def _rename_payload(parent_fd: int, source: str, recycle_fd: int, target: str) -
     except OSError as exc:
         if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM}:
             raise
+        logger.debug(
+            "Hard link unavailable (errno %s); using a checked plain rename of %s",
+            exc.errno,
+            target,
+        )
         _checked_plain_rename(parent_fd, source, recycle_fd, target)
     else:
+        logger.debug("Retiring %s via hard link + unlink fallback", target)
         os.unlink(source, dir_fd=parent_fd)
 
 
