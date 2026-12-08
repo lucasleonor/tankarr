@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from tankarr.torrent_utils import (
     release_number_hints,
     torrent_info_hash,
 )
-from tankarr.torrents import TorrentManager
+from tankarr.torrents import POLLABLE_STATUSES, TorrentManager
 from tests.test_importer import PNG, make_volume_zip, provision_library_identity
 
 
@@ -2413,7 +2414,8 @@ def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """R12/D10 wire contract: POST /api/torrents/{id}/import accepts ``force``
-    and ``replace_paths`` and hands them to ``Torrents.import_now``."""
+    and ``replace_paths``. A force request is handed to ``queue_import`` (it
+    runs in the background); a plain request goes to ``import_now``."""
     settings = Settings(
         data_dir=tmp_path / "data",
         library_dir=tmp_path / "library",
@@ -2429,15 +2431,21 @@ def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
     database.update_torrent_download(job["id"], status="failed")
 
     calls: list[dict] = []
+    queued: list[dict] = []
 
     async def fake_import_now(self, download_id, **kwargs):
         calls.append({"download_id": download_id, **kwargs})
         return database.get_torrent_download(download_id)
 
+    def fake_queue_import(self, download_id, **kwargs):
+        queued.append({"download_id": download_id, **kwargs})
+        return database.get_torrent_download(download_id)
+
     monkeypatch.setattr(TorrentManager, "import_now", fake_import_now)
+    monkeypatch.setattr(TorrentManager, "queue_import", fake_queue_import)
 
     with TestClient(create_app(settings)) as client:
-        response = client.post(
+        forced = client.post(
             f"/api/torrents/{job['id']}/import",
             json={
                 "force": True,
@@ -2445,12 +2453,356 @@ def test_torrent_import_api_accepts_and_passes_through_force_and_replace_paths(
                 "selected_paths": ["Kamui v01.cbz"],
             },
         )
+        plain = client.post(
+            f"/api/torrents/{job['id']}/import",
+            json={"replace_paths": ["Kamui v01.cbz"]},
+        )
+
+    assert forced.status_code == 200, forced.text
+    assert plain.status_code == 200, plain.text
+    assert len(queued) == 1 and len(calls) == 1
+    assert queued[0]["download_id"] == job["id"]
+    assert queued[0]["force"] is True
+    assert set(queued[0]["replace_paths"]) == {"Kamui v01.cbz"}
+    assert queued[0]["selected_paths"] == {"Kamui v01.cbz"}
+    assert calls[0]["force"] is False
+    assert set(calls[0]["replace_paths"]) == {"Kamui v01.cbz"}
+
+
+class PartialResultImporter:
+    """One book landed, one was already owned, one was skipped outright."""
+
+    async def import_torrent_download(self, job, content, **kwargs):
+        return {
+            "books": 1,
+            "paths": ["library/v02.cbz"],
+            "already_owned": 1,
+            "already_owned_paths": ["v01.cbz"],
+            "skip_decisions": [
+                {"path": "v01.cbz", "reason": "already_owned"},
+                {"path": "extras.cbz", "reason": "unnumbered"},
+            ],
+            "language_evidence": {"verdict": "confirmed"},
+        }
+
+
+@pytest.mark.asyncio
+async def test_partial_import_is_partial_not_failed_and_stays_actionable(
+    tmp_path: Path,
+):
+    """imported_books>0 with skipped files: status "partial", message
+    "Imported X of Y books", payload retained so the rest can be imported."""
+    database, qbit, manager, job = _completed_manager(
+        tmp_path, PartialResultImporter(), tmp_path / "download"
+    )
+
+    result = await manager.import_now(job["id"], force=True)
+
+    assert result["status"] == "partial"
+    assert result["message"] == "Imported 1 of 3 books"
+    assert result["imported_paths"] == ["library/v02.cbz"]
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "partial"
+    assert stored["language_evidence"]["import_decisions"] == {
+        "imported_paths": ["library/v02.cbz"],
+        "already_owned_paths": ["v01.cbz"],
+        "skipped": [{"path": "extras.cbz", "reason": "unnumbered"}],
+    }
+    # The client entry and the payload stay: the rest is still importable.
+    assert not qbit.deleted
+    assert Path(str(stored["content_path"])).exists()
+    # A partial row is not polled again automatically...
+    assert "partial" not in POLLABLE_STATUSES
+    # ...but it can still be force-imported.
+    manager.importer = SuccessfulImporter()
+    again = await manager.import_now(job["id"], force=True)
+    assert again["status"] == "imported"
+
+
+@pytest.mark.asyncio
+async def test_discard_purges_a_retired_payload_from_the_recycle_bin(tmp_path: Path):
+    """Dismissing a job whose refused payload sits in the bin reclaims the
+    space at once and keeps the receipt tombstone."""
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    content = tmp_path / "download"
+    content.mkdir()
+    (content / "v1.cbz").write_bytes(b"retained bytes")
+    qbit = FakeQBitTorrent(content)
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        SuccessfulImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        qbit,
+    )
+    failed = await manager._refuse_import(job, content, "No useful books")
+    retired = Path(str(failed["language_evidence"]["retired_payload"]))
+    assert retired.exists()
+
+    result = await manager.discard(job["id"], delete_files=False)
+
+    assert result == {
+        "id": job["id"],
+        "discarded": True,
+        "torrent_files_deleted": False,
+    }
+    # The client entry was detached without deleting files (by the refusal
+    # and again by the discard)...
+    assert qbit.deleted and all(
+        delete_files is False for _info_hash, delete_files in qbit.deleted
+    )
+    # ...and the bin entry is gone, with its receipt kept as a tombstone.
+    assert not retired.exists()
+    identifier = retired.name[: -len(".payload")]
+    receipt = json.loads((retired.parent / f"{identifier}.json").read_text())
+    assert receipt["state"] == "purged"
+    assert receipt["purged_at"]
+    with pytest.raises(KeyError):
+        database.get_torrent_download(job["id"])
+
+
+@pytest.mark.asyncio
+async def test_discard_without_a_retired_payload_just_deletes_the_row(tmp_path: Path):
+    database = Database(tmp_path / "tankarr.sqlite3")
+    database.initialize()
+    seed(database)
+    job = database.create_torrent_download("kamui", release())
+    content = tmp_path / "download"
+    content.mkdir()
+    qbit = FakeQBitTorrent(content)
+    manager = TorrentManager(
+        database,
+        FakeService(tmp_path),
+        SuccessfulImporter(),
+        FakeMetadata(),
+        FakeProwlarr(),
+        qbit,
+    )
+    database.update_torrent_download(job["id"], status="failed")
+
+    result = await manager.discard(job["id"], delete_files=True)
+
+    assert result["discarded"] is True
+    assert qbit.deleted == [(job["info_hash"], True)]
+    with pytest.raises(KeyError):
+        database.get_torrent_download(job["id"])
+
+
+def _file_endpoint_app(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+        torrent_poll_interval_seconds=300,
+    )
+    settings.torrent_download_dir = tmp_path / "downloads"
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    return settings, database
+
+
+def test_torrent_file_endpoint_serves_retained_files_confined_to_the_payload(
+    tmp_path: Path,
+):
+    settings, database = _file_endpoint_app(tmp_path)
+    content = tmp_path / "downloads" / "pack"
+    content.mkdir(parents=True)
+    (content / "vol-01.cbz").write_bytes(b"cbz-bytes")
+    (content / "page-01.png").write_bytes(b"png-bytes")
+    (content / "notes.pdf").write_bytes(b"pdf-bytes")
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"], status="completed", content_path=str(content)
+    )
+
+    with TestClient(create_app(settings)) as client:
+        cbz = client.get(
+            f"/api/torrents/{job['id']}/file", params={"path": "vol-01.cbz"}
+        )
+        assert cbz.status_code == 200, cbz.text
+        assert cbz.content == b"cbz-bytes"
+        assert cbz.headers["content-type"].startswith("application/zip")
+        assert "attachment" in cbz.headers["content-disposition"]
+
+        png = client.get(
+            f"/api/torrents/{job['id']}/file", params={"path": "page-01.png"}
+        )
+        assert png.status_code == 200
+        assert png.headers["content-type"].startswith("image/png")
+        assert "attachment" not in png.headers.get("content-disposition", "")
+
+        pdf = client.get(
+            f"/api/torrents/{job['id']}/file", params={"path": "notes.pdf"}
+        )
+        assert pdf.status_code == 200
+        assert pdf.headers["content-type"].startswith("application/pdf")
+
+        # Confined to the payload root: traversal and absolute paths rejected,
+        # a missing file inside the root is a 404.
+        assert (
+            client.get(
+                f"/api/torrents/{job['id']}/file", params={"path": "../secret.txt"}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/torrents/{job['id']}/file", params={"path": "/etc/passwd"}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/torrents/{job['id']}/file", params={"path": "gone.cbz"}
+            ).status_code
+            == 404
+        )
+        missing = client.get(
+            f"/api/torrents/{job['id'] + 100}/file", params={"path": "vol-01.cbz"}
+        )
+        assert missing.status_code == 404
+
+
+def test_torrent_file_endpoint_reads_a_payload_retired_to_the_recycle_bin(
+    tmp_path: Path,
+):
+    settings, database = _file_endpoint_app(tmp_path)
+    job = database.create_torrent_download("kamui", release())
+    retired = (
+        tmp_path / "downloads" / ".tankarr-download-recycle" / f"{'a' * 64}.payload"
+    )
+    retired.mkdir(parents=True)
+    (retired / "vol-01.cbz").write_bytes(b"retired-cbz")
+    database.update_torrent_download(
+        job["id"],
+        status="failed",
+        content_path=str(tmp_path / "downloads" / "gone"),
+        language_evidence={"retired_payload": str(retired)},
+    )
+
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/api/torrents/{job['id']}/file", params={"path": "vol-01.cbz"}
+        )
+        assert response.status_code == 200, response.text
+        assert response.content == b"retired-cbz"
+        # Anything outside the bin payload is not served.
+        outside = tmp_path / "downloads" / "other.cbz"
+        outside.write_bytes(b"other")
+        assert (
+            client.get(
+                f"/api/torrents/{job['id']}/file", params={"path": "../other.cbz"}
+            ).status_code
+            == 400
+        )
+
+
+@pytest.mark.asyncio
+async def test_queue_import_returns_at_once_and_the_background_task_completes(
+    tmp_path: Path,
+):
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, SuccessfulImporter(), tmp_path / "download"
+    )
+
+    result = manager.queue_import(job["id"], force=True)
+
+    assert result["status"] == "importing"
+    task = manager._import_tasks[job["id"]]
+    await asyncio.wait_for(task, 5)
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "imported"
+    assert job["id"] not in manager._import_tasks
+
+
+@pytest.mark.asyncio
+async def test_queue_import_marks_the_job_failed_when_the_import_raises(
+    tmp_path: Path,
+):
+    class ExplodingImporter:
+        async def import_torrent_download(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, ExplodingImporter(), tmp_path / "download"
+    )
+
+    result = manager.queue_import(job["id"])
+
+    assert result["status"] == "importing"
+    task = manager._import_tasks[job["id"]]
+    await asyncio.wait_for(task, 5)
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "failed"
+    assert "boom" in stored["message"]
+
+
+@pytest.mark.asyncio
+async def test_queue_import_rejects_a_status_that_cannot_be_imported(tmp_path: Path):
+    database, _qbit, manager, job = _completed_manager(
+        tmp_path, SuccessfulImporter(), tmp_path / "download"
+    )
+    database.update_torrent_download(job["id"], status="imported")
+
+    with pytest.raises(ValueError, match="can be imported"):
+        manager.queue_import(job["id"])
+    assert job["id"] not in manager._import_tasks
+
+
+@pytest.mark.asyncio
+async def test_import_endpoint_with_force_queues_the_import_and_returns_at_once(
+    tmp_path: Path,
+):
+    """POST /api/torrents/{id}/import with force answers immediately with the
+    queued job; the stored background task finishes the import."""
+    import httpx
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+        torrent_poll_interval_seconds=300,
+    )
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    content = tmp_path / "download"
+    content.mkdir()
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"], status="completed", content_path=str(content)
+    )
+
+    app = create_app(settings)
+    manager = app.state.torrents
+    manager.importer = SuccessfulImporter()
+    manager.qbittorrent = FakeQBitTorrent(content)
+    manager.qbittorrent.current = {
+        "hash": job["info_hash"],
+        "category": "tankarr",
+        "state": "pausedUP",
+        "progress": 1,
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/torrents/{job['id']}/import", json={"force": True}
+        )
 
     assert response.status_code == 200, response.text
-    assert len(calls) == 1
-    assert calls[0]["download_id"] == job["id"]
-    assert calls[0]["force"] is True
-    assert set(calls[0]["replace_paths"]) == {"Kamui v01.cbz"}
-    assert calls[0]["selected_paths"] == {"Kamui v01.cbz"}
-
-
+    assert response.json()["status"] == "importing"
+    task = manager._import_tasks[job["id"]]
+    await asyncio.wait_for(task, 5)
+    stored = database.get_torrent_download(job["id"])
+    assert stored["status"] == "imported"

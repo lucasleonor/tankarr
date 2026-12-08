@@ -89,6 +89,9 @@ class TorrentManager:
         self.internet_archive = internet_archive
         # Direct downloads Tankarr performs itself, by job id.
         self._direct_tasks: dict[int, asyncio.Task[None]] = {}
+        # Background imports started by queue_import, by job id, so the
+        # tasks are not garbage-collected before they finish.
+        self._import_tasks: dict[int, asyncio.Task[None]] = {}
         self.task: asyncio.Task[None] | None = None
         self._stopping = False
         self.last_poll_at: str | None = None
@@ -157,10 +160,12 @@ class TorrentManager:
                 self.task = None
         finally:
             tasks = list(self._direct_tasks.values())
+            tasks += list(self._import_tasks.values())
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._direct_tasks.clear()
+            self._import_tasks.clear()
 
     async def _run(self) -> None:
         while True:
@@ -402,12 +407,10 @@ class TorrentManager:
         )
         return await self._recycle_rejected_payload(failed)
 
-    def _recycle_bin_root(self, job: dict[str, Any]) -> Path | None:
-        """The service recycle bin root on this job's download filesystem."""
-        from tankarr.download_recycle import BIN_NAME
-
+    def _download_mount_root(self, job: dict[str, Any]) -> Path | None:
+        """The configured download filesystem this job's payload lives on."""
         if self._is_direct(job):
-            return self.direct_download_dir / BIN_NAME
+            return self.direct_download_dir
         key = (
             "usenet_download_dir"
             if str(job.get("protocol") or "") == "usenet"
@@ -416,7 +419,16 @@ class TorrentManager:
         configured = getattr(self.settings, key, None)
         if configured is None:
             return None
-        return Path(configured) / BIN_NAME
+        return Path(configured)
+
+    def _recycle_bin_root(self, job: dict[str, Any]) -> Path | None:
+        """The service recycle bin root on this job's download filesystem."""
+        from tankarr.download_recycle import BIN_NAME
+
+        root = self._download_mount_root(job)
+        if root is None:
+            return None
+        return root / BIN_NAME
 
     def _find_retained_content(self, job: dict[str, Any]) -> Path | None:
         """The retained payload or the recycled one, if either still exists.
@@ -447,6 +459,47 @@ class TorrentManager:
             "retained payload nor the recycle bin holds it anymore; Retry fetches "
             "it again"
         )
+
+    def _purge_retired_payload(self, job: dict[str, Any]) -> bool:
+        """Delete a refused payload retired to the recycle bin, tombstone kept.
+
+        Dismissing the job removes the row that references the bin entry, so
+        the space is reclaimed now instead of at the retention sweep; the
+        receipt stays behind marked ``purged`` (R5/D2 tombstone semantics).
+        Returns True when a bin entry was purged.
+        """
+        from tankarr.download_recycle import purge_recycled_payload
+
+        retired = str((job.get("language_evidence") or {}).get("retired_payload") or "")
+        if not retired:
+            return False
+        root = self._download_mount_root(job)
+        if root is None:
+            return False
+        bin_root = self._recycle_bin_root(job)
+        if bin_root is None:
+            return False
+        try:
+            resolved = Path(retired).resolve()
+            if (
+                not resolved.is_relative_to(bin_root.resolve())
+                or resolved == bin_root.resolve()
+                or not resolved.exists()
+            ):
+                return False
+            result = purge_recycled_payload(root, resolved)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Could not purge the retired payload of job %s: %s", job["id"], exc
+            )
+            return False
+        if result["errors"]:
+            logger.warning(
+                "Retired payload purge of job %s reported: %s",
+                job["id"],
+                "; ".join(result["errors"]),
+            )
+        return bool(result["purged"])
 
     async def sweep_orphans(self) -> dict[str, Any]:
         """Remove Tankarr's own torrents in its category that no job references.
@@ -1282,12 +1335,19 @@ class TorrentManager:
         assigned: dict[str, dict[str, Any]] | None = None,
         force: bool = False,
         replace_paths: set[str] | None = None,
+        _from_queue: bool = False,
     ) -> dict[str, Any]:
         self.service.assert_mutations_allowed()
         async with self._operation_lock:
             job = self.database.get_torrent_download(download_id)
-            if job["status"] not in {"completed", "review", "failed"}:
-                raise ValueError("Only completed or review downloads can be imported")
+            allowed = {"completed", "review", "failed", "partial"}
+            if _from_queue:
+                # queue_import already set this status before spawning us.
+                allowed.add("importing")
+            if job["status"] not in allowed:
+                raise ValueError(
+                    "Only completed, review, failed or partial downloads can be imported"
+                )
             if self._is_direct(job):
                 content = Path(str(job.get("content_path") or ""))
                 if not str(job.get("content_path") or "") or not content.exists():
@@ -1348,6 +1408,82 @@ class TorrentManager:
                 force=force,
                 replace_paths=replace_paths,
             )
+
+    def queue_import(
+        self,
+        download_id: int,
+        *,
+        confirm_language: bool = False,
+        skip_unnumbered: bool = False,
+        selected_paths: set[str] | None = None,
+        assigned: dict[str, dict[str, Any]] | None = None,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Start an import in the background and return the job at once.
+
+        The same guards as ``import_now`` run synchronously (status, payload);
+        the import itself runs in a stored asyncio task so the API answers
+        immediately and the row's polling shows importing -> imported/failed.
+        """
+        self.service.assert_mutations_allowed()
+        job = self.database.get_torrent_download(download_id)
+        if job["status"] not in {"completed", "review", "failed", "partial"}:
+            raise ValueError(
+                "Only completed, review, failed or partial downloads can be imported"
+            )
+        if self._is_direct(job):
+            content = Path(str(job.get("content_path") or ""))
+            if not str(job.get("content_path") or "") or not content.exists():
+                raise FileNotFoundError(
+                    "The downloaded file is gone; Retry fetches it again"
+                )
+        elif (
+            self._find_retained_content(job) is None
+            and str(job.get("protocol") or "torrent") != "usenet"
+            and str(job.get("qbit_state") or "").casefold() == "removed"
+        ):
+            # No retained bytes and no client entry: import_now could only fail.
+            raise FileNotFoundError(
+                "The downloaded payload is gone: neither the download client, the "
+                "retained payload nor the recycle bin holds it anymore; Retry fetches "
+                "it again"
+            )
+        job_id = int(download_id)
+        current = self._import_tasks.get(job_id)
+        if current is not None and not current.done():
+            return self.database.get_torrent_download(job_id)
+        job = self.database.update_torrent_download(
+            job_id, status="importing", message="Import queued"
+        )
+        kwargs = {
+            "confirm_language": confirm_language,
+            "skip_unnumbered": skip_unnumbered,
+            "selected_paths": selected_paths,
+            "assigned": assigned,
+            "force": force,
+            "replace_paths": replace_paths,
+        }
+        self._import_tasks[job_id] = asyncio.create_task(
+            self._run_queued_import(job_id, kwargs), name=f"tankarr-import-{job_id}"
+        )
+        return job
+
+    async def _run_queued_import(
+        self, download_id: int, kwargs: dict[str, Any]
+    ) -> None:
+        try:
+            await self.import_now(download_id, _from_queue=True, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the job records its failure
+            self.database.update_torrent_download(
+                download_id,
+                status="failed",
+                message=redact_secrets(f"{type(exc).__name__}: {exc}")[:500],
+            )
+        finally:
+            self._import_tasks.pop(download_id, None)
 
     def _edition_conflict(self, job: dict[str, Any]) -> str | None:
         """Refuse loose chapters when an explicitly book-based collection owns books.
@@ -1549,17 +1685,30 @@ class TorrentManager:
             return await self._refuse_import(
                 job, content, import_message, evidence=evidence
             )
+        # Some selected files did not land (already owned, or skipped for
+        # another reason): the release is partially imported, not failed, and
+        # the payload stays retained so the rest can still be force-imported.
+        partial = bool(already_owned or extra_decisions)
+        total_books = imported_books + already_owned + len(extra_decisions)
         updated = self.database.update_torrent_download(
             job["id"],
-            status="imported",
+            status="partial" if partial else "imported",
             progress=1,
             content_path=content,
             imported_paths=result["paths"],
             language_evidence=evidence,
-            message=import_message,
+            message=(
+                f"Imported {imported_books} of {total_books} books"
+                if partial
+                else import_message
+            ),
         )
         usenet = str(job.get("protocol") or "torrent") == "usenet"
-        if self._is_direct(job):
+        if partial:
+            # The remaining files must stay reachable for a later force
+            # import: keep the client entry and the payload in place.
+            pass
+        elif self._is_direct(job):
             # The staging copy has done its job; the library holds the book.
             self._discard_direct_files(job)
             updated = self.database.update_torrent_download(
@@ -1679,6 +1828,9 @@ class TorrentManager:
                 await self.qbittorrent.delete_torrent(
                     job["info_hash"], delete_files=delete_files
                 )
+            # The row is going away: a refused payload retired to the recycle
+            # bin loses its only reference, so reclaim it now (tombstone kept).
+            self._purge_retired_payload(job)
             self.database.delete_torrent_download(download_id)
             return {
                 "id": download_id,

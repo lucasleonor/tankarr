@@ -28,7 +28,7 @@ const TERMINAL = new Set(["completed", "failed"]);
 // still decide; the row then stays in the active queue (R6/D6).
 const RETAINED_QBIT_STATES = new Set(["review_required", "seeding", "recycle_pending"]);
 // The unified force-import panel serves every refusal type alike (D10).
-const FORCEABLE_TORRENT_STATUSES = new Set(["completed", "review", "failed"]);
+const FORCEABLE_TORRENT_STATUSES = new Set(["completed", "review", "failed", "partial"]);
 const ACTIVE_STATUSES = ["running", "downloading", "packaging", "importing", "queued"];
 const PAGE_SIZE = 15;
 
@@ -50,16 +50,23 @@ function normalized(value: string): string {
 }
 
 // The payload of a refused release still exists: retained in place, pending
-// recycle, or moved to the recycle bin within its retention window.
+// recycle, or moved to the recycle bin within its retention window. A partial
+// import keeps its payload on purpose, so the rest of the release can still
+// be force-imported while the row stays actionable.
 function torrentPayloadRetained(job: TorrentDownload): boolean {
   if (job.qbit_state && RETAINED_QBIT_STATES.has(job.qbit_state)) return true;
   const retired = job.language_evidence?.retired_payload;
-  return typeof retired === "string" && retired.length > 0;
+  if (typeof retired === "string" && retired.length > 0) return true;
+  if (job.status === "partial" && job.content_path) return true;
+  return false;
 }
 
-/** A failed/review row awaits the operator's decision while its payload exists. */
+/** A failed/review/partial row awaits the operator's decision while its payload exists. */
 function awaitingDecision(job: TorrentDownload): boolean {
-  return (job.status === "failed" || job.status === "review") && torrentPayloadRetained(job);
+  return (
+    (job.status === "failed" || job.status === "review" || job.status === "partial") &&
+    torrentPayloadRetained(job)
+  );
 }
 
 function isTorrentTerminal(job: TorrentDownload): boolean {
@@ -420,9 +427,17 @@ export default function ActivityPage() {
   };
 
   // One submit per panel: force + selected_paths + assigned + replace_paths.
+  // The endpoint queues the import and answers immediately, so the modal
+  // closes at once; the row's own polling shows importing -> imported/failed.
   const submitForceImport = (job: TorrentDownload, options: ForceImportOptions) => {
-    void torrentAction(() => api.importTorrent(job.id, options), t("Release force-imported."))
-      .then(() => setForceTarget((current) => (current?.id === job.id ? null : current)));
+    setForceTarget((current) => (current?.id === job.id ? null : current));
+    void api
+      .importTorrent(job.id, options)
+      .then(() => {
+        notify("success", t("Force import started."));
+        void refreshTorrents();
+      })
+      .catch((caught) => notify("error", String(caught)));
   };
 
   return (
@@ -709,10 +724,10 @@ export default function ActivityPage() {
                                   >
                                     <Icon name="external" size={15} />
                                   </a>
-                                ) : job.protocol === "http" && job.source_url ? (
+                                ) : job.source_url ? (
                                   <a
                                     className="btn btn-ghost btn-icon"
-                                    title={t("Open on archive.org")}
+                                    title={t("Open on {source}", { source: job.indexer || job.source })}
                                     href={job.source_url}
                                     target="_blank"
                                     rel="noreferrer"
@@ -740,6 +755,20 @@ export default function ActivityPage() {
                                     onClick={() => setForceTarget(job)}
                                   >
                                     <Icon name="upload" size={15} />
+                                  </button>
+                                ) : null}
+                                {job.status === "failed" || job.status === "partial" ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-icon"
+                                    title={t("Dismiss")}
+                                    disabled={torrentBusy}
+                                    onClick={() => {
+                                      if (window.confirm(t("Dismiss this release? The download client keeps its files.")))
+                                        void torrentAction(() => api.discardTorrent(job.id, false), t("Release dismissed."));
+                                    }}
+                                  >
+                                    <Icon name="close" size={15} />
                                   </button>
                                 ) : null}
                                 <button
@@ -907,6 +936,7 @@ function releaseBooks(job: TorrentDownload): { label: string; imported: boolean 
 function torrentPill(status: string) {
   if (status === "completed") return { kind: "info", label: t("Downloaded") };
   if (status === "checking") return { kind: "info", label: t("Checking") };
+  if (status === "partial") return { kind: "warn", label: t("Partial") };
   return jobStatusPill(status);
 }
 
@@ -1112,6 +1142,16 @@ function ForceImportPanel({
                     <span className="import-path" title={row.path}>
                       {row.path}
                     </span>
+                    <a
+                      className="btn btn-ghost btn-icon"
+                      title={t("Open file")}
+                      aria-label={t("Open file {path}", { path: row.path })}
+                      href={api.torrentFileUrl(job.id, row.path)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <Icon name="external" size={14} />
+                    </a>
                     <div className="muted small">
                       {formatBytes(row.size)}
                       {row.pages ? ` · ${tn(row.pages, "{count} page", "{count} pages")}` : ""}
