@@ -1761,7 +1761,7 @@ def _seed_kamui(database: Database) -> None:
 async def test_force_import_imports_despite_refused_audit_verdicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """R1/R2: ``force=True`` skips the LanguageReviewRequired raise even for
+    """``force=True`` skips the LanguageReviewRequired raise even for
     per-file ``refused`` verdicts, imports the book, and records ``forced:
     true`` next to the original verdicts in the evidence."""
     settings = Settings(
@@ -1826,7 +1826,7 @@ class ReplaceRecordingService:
 async def test_replace_paths_replaces_only_the_listed_owned_slots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """R12: a file listed in ``replace_paths`` reaches
+    """A file listed in ``replace_paths`` reaches
     ``publish_external_import(..., replace=True)`` even though its slot is
     already owned; owned files not listed there are still skipped."""
     import logging

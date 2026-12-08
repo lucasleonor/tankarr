@@ -25,7 +25,7 @@ const contents: TorrentContents = {
 };
 const REFUSAL_MESSAGE = "Import refused: the pages or release language conflict with the series language.";
 // A refused download whose payload still exists (retained in place or retired
-// to the service recycle bin) awaits the operator's decision (R6/D6).
+// to the service recycle bin) awaits the operator's decision.
 const failedRefusal = (overrides: Partial<TorrentDownload> = {}): TorrentDownload => ({
   ...release, status: "failed", message: REFUSAL_MESSAGE, ...overrides,
 });
@@ -105,7 +105,7 @@ it.each([
   vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required", message })]);
   activity();
   const dialog = await openForcePanel();
-  // One panel for every refusal type (D10): the refusal message and the release file list render alike.
+  // One panel for every refusal type: the refusal message and the release file list render alike.
   expect(within(dialog).getByText(message)).toBeTruthy();
   expect(within(dialog).getByText(/Import this release anyway, overriding the refusal\./)).toBeTruthy();
   expect(await within(dialog).findByText("pack/vol-03.cbz")).toBeTruthy();

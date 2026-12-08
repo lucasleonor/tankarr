@@ -25,9 +25,9 @@ import { locale, t, tn } from "../i18n";
 const TERMINAL = new Set(["completed", "failed"]);
 // Refusal retention states: the payload is still on disk (retained in place,
 // still seeding, or moved to the service recycle bin) so the operator can
-// still decide; the row then stays in the active queue (R6/D6).
+// still decide; the row then stays in the active queue.
 const RETAINED_QBIT_STATES = new Set(["review_required", "seeding", "recycle_pending"]);
-// The unified force-import panel serves every refusal type alike (D10).
+// The unified force-import panel serves every refusal type alike.
 const FORCEABLE_TORRENT_STATUSES = new Set(["completed", "review", "failed", "partial"]);
 const ACTIVE_STATUSES = ["running", "downloading", "packaging", "importing", "queued"];
 const PAGE_SIZE = 15;
@@ -982,7 +982,7 @@ type ForceFileRow = {
   replace: boolean;
 };
 
-// One unified panel for every refusal type (D10): the release's files with a
+// One unified panel for every refusal type: the release's files with a
 // per-file select, editable volume/chapter pre-filled from auto-detection,
 // and a replace-existing toggle for slots the library already owns. A single
 // submit sends force + selected_paths + assigned + replace_paths.

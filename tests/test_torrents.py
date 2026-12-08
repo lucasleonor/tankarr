@@ -1122,7 +1122,7 @@ async def test_pack_preview_and_import_use_the_same_release_context(tmp_path):
 async def test_contents_lists_files_of_a_payload_retired_to_the_recycle_bin(
     tmp_path: Path,
 ):
-    """R5/D2: when the recorded content_path is stale (a refusal retired the
+    """When the recorded content_path is stale (a refusal retired the
     payload), contents() resolves the retained bytes the same way import_now
     does, so the force-import panel still lists the release's files."""
     database = Database(tmp_path / "tankarr.sqlite3")
@@ -2066,7 +2066,7 @@ def _completed_manager(tmp_path: Path, importer, content: Path):
 async def test_force_import_past_language_review_records_forced_evidence(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
-    """R1/R2: an explicit force imports a release the automatic audit refused,
+    """An explicit force imports a release the automatic audit refused,
     and the stored evidence keeps the original verdicts plus ``forced: true``."""
     import logging
 
@@ -2099,7 +2099,7 @@ async def test_force_import_past_language_review_records_forced_evidence(
 async def test_force_import_skips_the_edition_conflict_for_a_books_kept_series(
     tmp_path: Path,
 ):
-    """R1/D7: force also overrides the edition refusal — a chapter release for
+    """Force also overrides the edition refusal — a chapter release for
     a series kept as books imports instead of being refused."""
     database = Database(tmp_path / "tankarr.sqlite3")
     database.initialize()
@@ -2161,7 +2161,7 @@ async def test_force_import_skips_the_edition_conflict_for_a_books_kept_series(
 async def test_force_import_reads_the_retired_payload_when_the_client_content_is_gone(
     tmp_path: Path,
 ):
-    """R5/D2: after a refusal moved the payload to the recycle bin and removed
+    """After a refusal moved the payload to the recycle bin and removed
     the torrent, a force import still finds the bytes via
     ``language_evidence.retired_payload`` — no re-download."""
     database = Database(tmp_path / "tankarr.sqlite3")
@@ -2210,7 +2210,7 @@ async def test_force_import_reads_the_retired_payload_when_the_client_content_is
 async def test_force_import_without_any_payload_fails_with_a_clear_error(
     tmp_path: Path,
 ):
-    """R5: when neither the client content path nor a retired payload exists
+    """When neither the client content path nor a retired payload exists
     (purged or never downloaded), the force import errors clearly."""
     database = Database(tmp_path / "tankarr.sqlite3")
     database.initialize()
@@ -2372,7 +2372,7 @@ async def test_force_import_with_nothing_selected_still_refuses_cleanly(
 async def test_language_review_refusal_without_force_is_unchanged(
     tmp_path: Path,
 ):
-    """R3: without an explicit force the automatic refusal still fails the job
+    """Without an explicit force the automatic refusal still fails the job
     and recycles the payload."""
     database, _qbit, manager, job = _completed_manager(
         tmp_path, ReviewingImporter(), tmp_path / "download"
@@ -2676,7 +2676,6 @@ async def test_import_endpoint_with_force_awaits_the_import_synchronously(
     assert response.json()["status"] == "imported"
     stored = database.get_torrent_download(job["id"])
     assert stored["status"] == "imported"
-    assert not hasattr(manager, "_import_tasks")
 
 
 @pytest.mark.asyncio

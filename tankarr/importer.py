@@ -2191,7 +2191,7 @@ class LibraryImporter:
                 audits = corroborate_release_language(audits)
             language_evidence["ocr"] = audits
             # A forced import implies a manual decision and never raises here,
-            # not even for refused verdicts (R1/R2); the per-file verdicts stay
+            # not even for refused verdicts; the per-file verdicts stay
             # in the evidence next to the top-level forced flag.
             manual_decision = manual_language or force
             hard_refusal = manual_decision and any(
