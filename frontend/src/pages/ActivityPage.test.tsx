@@ -310,6 +310,45 @@ it("keeps a partial row in the active list with its 'Imported X of Y' message, F
   expect(screen.queryByText("The queue is empty")).toBeNull();
 });
 
+it.each([
+  ["its refusal message", { qbit_state: "review_required" }],
+  ["a language-review verdict", { qbit_state: "review_required", message: "Release held for language review.", language_evidence: { verdict: "review" } }],
+] as const)("renders a Rejected pill for a failed row flagged by %s", async (_flag, overrides) => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal(overrides)]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  // Headline and row both read "Rejected", never "Failed".
+  expect((await screen.findAllByText("Rejected")).length).toBeGreaterThan(0);
+  expect(screen.queryByText("Failed")).toBeNull();
+});
+
+it("renders a Failed pill for a failed row that is not an import refusal", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([
+    failedRefusal({
+      message: "qBittorrent unreachable: connection refused",
+      language_evidence: { retired_payload: "/downloads/.tankarr-download-recycle/fixture/Example release" },
+    }),
+  ]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  expect((await screen.findAllByText("Failed")).length).toBeGreaterThan(0);
+  expect(screen.queryByText("Rejected")).toBeNull();
+});
+
+it("renders a Partial pill for a partial row", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([
+    { ...release, status: "partial", message: "Imported 1 of 3 books", content_path: "/downloads/pack" },
+  ]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  expect((await screen.findAllByText("Partial")).length).toBeGreaterThan(0);
+  expect(screen.queryByText("Rejected")).toBeNull();
+  expect(screen.queryByText("Failed")).toBeNull();
+});
+
 it("dismisses a failed row with discardTorrent(id, false) after confirming", async () => {
   const discardSpy = vi.spyOn(api, "discardTorrent").mockResolvedValue({ id: 7, discarded: true, torrent_files_deleted: false });
   vi.spyOn(window, "confirm").mockReturnValue(true);
