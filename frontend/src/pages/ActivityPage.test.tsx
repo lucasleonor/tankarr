@@ -294,3 +294,78 @@ it("renders skipped entries with their reason, including in the empty state", as
   expect(within(dialog).getByText("pack/cover.jpg — Not a comic archive")).toBeTruthy();
   expect((within(dialog).getByRole("button", { name: "Force import 0 files" }) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it("keeps a partial row in the active list with its 'Imported X of Y' message, Force import and Dismiss", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([
+    { ...release, status: "partial", message: "Imported 1 of 3 books", content_path: "/downloads/pack" },
+  ]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  // Non-terminal while the payload is retained: pill, message and both actions.
+  expect((await screen.findAllByText("Partial")).length).toBeGreaterThan(0);
+  expect(screen.getByText("Imported 1 of 3 books")).toBeTruthy();
+  expect(screen.getByTitle("Force import")).toBeTruthy();
+  expect(screen.getByTitle("Dismiss")).toBeTruthy();
+  expect(screen.queryByText("The queue is empty")).toBeNull();
+});
+
+it("dismisses a failed row with discardTorrent(id, false) after confirming", async () => {
+  const discardSpy = vi.spyOn(api, "discardTorrent").mockResolvedValue({ id: 7, discarded: true, torrent_files_deleted: false });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  fireEvent.click(await screen.findByTitle("Dismiss"));
+  await waitFor(() => expect(discardSpy).toHaveBeenCalledWith(7, false));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Release dismissed."));
+});
+
+it("does not dismiss a failed row when the confirm is declined", async () => {
+  const discardSpy = vi.spyOn(api, "discardTorrent").mockResolvedValue({ id: 7, discarded: true, torrent_files_deleted: false });
+  vi.spyOn(window, "confirm").mockReturnValue(false);
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  fireEvent.click(await screen.findByTitle("Dismiss"));
+  expect(window.confirm).toHaveBeenCalledTimes(1);
+  expect(discardSpy).not.toHaveBeenCalled();
+});
+
+it("links the provider page with 'Open on {source}' when no client URL is set", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([
+    { ...release, source_url: "https://nyaa.si/view/2053711", indexer: "Nyaa.si", client_url: null },
+  ]);
+  activity();
+  await screen.findByRole("link", { name: "Example series" });
+  fireEvent.click(screen.getByTitle("Show items"));
+  const link = await screen.findByTitle("Open on Nyaa.si");
+  expect(link.getAttribute("href")).toBe("https://nyaa.si/view/2053711");
+  expect(link.getAttribute("target")).toBe("_blank");
+});
+
+it("closes the force-import modal immediately and toasts 'Force import started.'", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  const importSpy = vi.spyOn(api, "importTorrent").mockResolvedValue({ ...release, status: "importing", message: "Import queued" });
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-03.cbz");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Force import 2 files" }));
+  await waitFor(() => expect(importSpy).toHaveBeenCalledTimes(1));
+  // The modal is gone right away; the row's polling shows the rest.
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Force import" })).toBeNull());
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Force import started."));
+});
+
+it("offers a per-row Open link to the retained file in the force-import panel", async () => {
+  vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
+  activity();
+  const dialog = await openForcePanel();
+  await within(dialog).findByText("pack/vol-03.cbz");
+  const open = within(dialog).getByLabelText("Open file pack/vol-03.cbz");
+  expect(open.getAttribute("href")).toBe("/api/torrents/7/file?path=pack%2Fvol-03.cbz");
+  expect(open.getAttribute("target")).toBe("_blank");
+  expect(within(dialog).getByLabelText("Open file pack/vol-04.cbz")).toBeTruthy();
+});
