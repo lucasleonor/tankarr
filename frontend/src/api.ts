@@ -554,9 +554,6 @@ export const api = {
   },
   torrentContents: (downloadId: number) =>
     request<TorrentContents>(`/api/torrents/${downloadId}/contents`),
-  // Browser URL that streams one retained file of a download (target _blank).
-  torrentFileUrl: (downloadId: number, path: string) =>
-    serverUrl(`/api/torrents/${downloadId}/file?path=${encodeURIComponent(path)}`),
   importTorrent: (
     downloadId: number,
     options: {

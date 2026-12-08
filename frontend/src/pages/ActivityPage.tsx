@@ -1158,16 +1158,6 @@ function ForceImportPanel({
                     <span className="import-path" title={row.path}>
                       {row.path}
                     </span>
-                    <a
-                      className="btn btn-ghost btn-icon"
-                      title={t("Open file")}
-                      aria-label={t("Open file {path}", { path: row.path })}
-                      href={api.torrentFileUrl(job.id, row.path)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      <Icon name="external" size={14} />
-                    </a>
                     <div className="muted small">
                       {formatBytes(row.size)}
                       {row.pages ? ` · ${tn(row.pages, "{count} page", "{count} pages")}` : ""}

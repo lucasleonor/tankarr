@@ -802,8 +802,6 @@
   "Open a book and select Save bookmark to keep your place.": "Apri un libro e seleziona Salva segnalibro per tenere il punto.",
   "Open a book to read chapters stored inside it.": "Apri un libro per leggere i capitoli che contiene.",
   "Open in {client}": "Apri in {client}",
-  "Open file": "Apri file",
-  "Open file {path}": "Apri file {path}",
   "Open navigation": "Apri la navigazione",
   "Open on {source}": "Apri su {source}",
   "Open series": "Apri la serie",
