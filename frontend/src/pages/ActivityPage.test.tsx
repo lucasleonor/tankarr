@@ -385,15 +385,25 @@ it("links the provider page with 'Open on {source}' when no client URL is set", 
   expect(link.getAttribute("target")).toBe("_blank");
 });
 
-it("closes the force-import modal immediately and toasts 'Force import started.'", async () => {
+it("closes the force-import modal without waiting for the import response", async () => {
   vi.mocked(api.torrents).mockResolvedValue([failedRefusal({ qbit_state: "review_required" })]);
-  const importSpy = vi.spyOn(api, "importTorrent").mockResolvedValue({ ...release, status: "importing", message: "Import queued" });
+  // The request stays in flight: the endpoint runs the import synchronously
+  // and a big pack can take a while.
+  let settle!: (value: TorrentDownload) => void;
+  const importSpy = vi
+    .spyOn(api, "importTorrent")
+    .mockImplementation(() => new Promise<TorrentDownload>((resolve) => { settle = resolve; }));
   activity();
   const dialog = await openForcePanel();
   await within(dialog).findByText("pack/vol-03.cbz");
+  const torrentsBefore = vi.mocked(api.torrents).mock.calls.length;
   fireEvent.click(within(dialog).getByRole("button", { name: "Force import 2 files" }));
   await waitFor(() => expect(importSpy).toHaveBeenCalledTimes(1));
-  // The modal is gone right away; the row's polling shows the rest.
+  // The modal is gone while the request is still pending; the UI stays usable.
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Force import" })).toBeNull());
+  expect(vi.mocked(api.torrents).mock.calls.length).toBe(torrentsBefore);
+  // When the response settles, the toast and the refreshed job list land.
+  settle({ ...release, status: "imported", message: "Imported" });
   await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Force import started."));
+  await waitFor(() => expect(vi.mocked(api.torrents).mock.calls.length).toBeGreaterThan(torrentsBefore));
 });

@@ -427,14 +427,20 @@ export default function ActivityPage() {
   };
 
   // One submit per panel: force + selected_paths + assigned + replace_paths.
-  // The endpoint queues the import and answers immediately, so the modal
-  // closes at once; the row's own polling shows importing -> imported/failed.
+  // The endpoint runs the import synchronously and a big pack can take a
+  // while, so the modal closes at once and the request runs in the
+  // background: the UI stays usable while we wait, and the toast plus the
+  // refreshed list land when the response settles.
   const submitForceImport = (job: TorrentDownload, options: ForceImportOptions) => {
     setForceTarget((current) => (current?.id === job.id ? null : current));
     void api
       .importTorrent(job.id, options)
-      .then(() => {
-        notify("success", t("Force import started."));
+      .then((result) => {
+        if (result && typeof result === "object" && "status" in result && result.status === "failed") {
+          notify("error", "message" in result ? String(result.message) : t("Release import failed."));
+        } else {
+          notify("success", t("Force import started."));
+        }
         void refreshTorrents();
       })
       .catch((caught) => notify("error", String(caught)));
