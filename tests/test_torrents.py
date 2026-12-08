@@ -2524,9 +2524,12 @@ async def test_partial_import_is_partial_not_failed_and_stays_actionable(
 
 
 @pytest.mark.asyncio
-async def test_discard_purges_a_retired_payload_from_the_recycle_bin(tmp_path: Path):
-    """Dismissing a job whose refused payload sits in the bin reclaims the
-    space at once and keeps the receipt tombstone."""
+async def test_discard_keeps_the_retired_payload_for_the_retention_sweep(
+    tmp_path: Path,
+):
+    """Dismissing a job whose refused payload sits in the bin only removes the
+    row: the bin entry and its receipt stay until the retention sweep purges
+    them."""
     database = Database(tmp_path / "tankarr.sqlite3")
     database.initialize()
     seed(database)
@@ -2559,14 +2562,16 @@ async def test_discard_purges_a_retired_payload_from_the_recycle_bin(tmp_path: P
     assert qbit.deleted and all(
         delete_files is False for _info_hash, delete_files in qbit.deleted
     )
-    # ...and the bin entry is gone, with its receipt kept as a tombstone.
-    assert not retired.exists()
-    identifier = retired.name[: -len(".payload")]
-    receipt = json.loads((retired.parent / f"{identifier}.json").read_text())
-    assert receipt["state"] == "purged"
-    assert receipt["purged_at"]
+    # ...the row is gone...
     with pytest.raises(KeyError):
         database.get_torrent_download(job["id"])
+    # ...but the bin entry and its receipt are untouched: only the retention
+    # sweep (purge_download_recycle) purges them.
+    assert retired.exists()
+    identifier = retired.name[: -len(".payload")]
+    receipt = json.loads((retired.parent / f"{identifier}.json").read_text())
+    assert receipt["state"] == "committed"
+    assert "purged_at" not in receipt
 
 
 @pytest.mark.asyncio
@@ -2597,69 +2602,12 @@ async def test_discard_without_a_retired_payload_just_deletes_the_row(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_queue_import_returns_at_once_and_the_background_task_completes(
-    tmp_path: Path,
-):
-    database, _qbit, manager, job = _completed_manager(
-        tmp_path, SuccessfulImporter(), tmp_path / "download"
-    )
-
-    result = manager.queue_import(job["id"], force=True)
-
-    assert result["status"] == "importing"
-    task = manager._import_tasks[job["id"]]
-    await asyncio.wait_for(task, 5)
-    stored = database.get_torrent_download(job["id"])
-    assert stored["status"] == "imported"
-    assert job["id"] not in manager._import_tasks
-
-
-@pytest.mark.asyncio
-async def test_queue_import_marks_the_job_failed_when_the_import_raises(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-):
-    import logging
-
-    class ExplodingImporter:
-        async def import_torrent_download(self, *args, **kwargs):
-            raise RuntimeError("boom")
-
-    database, _qbit, manager, job = _completed_manager(
-        tmp_path, ExplodingImporter(), tmp_path / "download"
-    )
-
-    with caplog.at_level(logging.DEBUG):
-        result = manager.queue_import(job["id"])
-
-        assert result["status"] == "importing"
-        task = manager._import_tasks[job["id"]]
-        await asyncio.wait_for(task, 5)
-
-    stored = database.get_torrent_download(job["id"])
-    assert stored["status"] == "failed"
-    assert "boom" in stored["message"]
-    # The background task's failure is an ERROR with a traceback, and the
-    # queueing itself is an INFO lifecycle line.
-    errors = [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.ERROR and record.exc_info
-    ]
-    assert any("boom" in record.getMessage() for record in errors)
-    assert any(
-        "Queued import of download" in record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.INFO
-    )
-
-
-@pytest.mark.asyncio
 async def test_unexpected_import_error_marks_the_job_failed_and_reraises(
     tmp_path: Path,
 ):
     """An unexpected importer exception from a direct import_now call sets the
     job status to failed with a redacted message and re-raises; the ERROR line
-    with a traceback is emitted by the queued-import and endpoint paths."""
+    with a traceback is emitted by the import endpoint."""
 
     class ExplodingImporter:
         async def import_torrent_download(self, *args, **kwargs):

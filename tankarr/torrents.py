@@ -455,55 +455,6 @@ class TorrentManager:
             "it again"
         )
 
-    def _purge_retired_payload(self, job: dict[str, Any]) -> bool:
-        """Delete a refused payload retired to the recycle bin, tombstone kept.
-
-        Dismissing the job removes the row that references the bin entry, so
-        the space is reclaimed now instead of at the retention sweep; the
-        receipt stays behind marked ``purged`` (R5/D2 tombstone semantics).
-        Returns True when a bin entry was purged.
-        """
-        from tankarr.download_recycle import purge_recycled_payload
-
-        retired = str((job.get("language_evidence") or {}).get("retired_payload") or "")
-        if not retired:
-            return False
-        root = self._download_mount_root(job)
-        if root is None:
-            return False
-        bin_root = self._recycle_bin_root(job)
-        if bin_root is None:
-            return False
-        try:
-            resolved = Path(retired).resolve()
-            if (
-                not resolved.is_relative_to(bin_root.resolve())
-                or resolved == bin_root.resolve()
-                or not resolved.exists()
-            ):
-                return False
-            result = purge_recycled_payload(root, resolved)
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                "Could not purge the retired payload of job %s: %s",
-                job["id"],
-                redact_secrets(str(exc)),
-            )
-            return False
-        if result["errors"]:
-            logger.warning(
-                "Retired payload purge of job %s reported: %s",
-                job["id"],
-                redact_secrets("; ".join(result["errors"])),
-            )
-        if result["purged"]:
-            logger.debug(
-                "Purged retired payload of job %s: %s",
-                job["id"],
-                redact_secrets(str(resolved)),
-            )
-        return bool(result["purged"])
-
     async def sweep_orphans(self) -> dict[str, Any]:
         """Remove Tankarr's own torrents in its category that no job references.
 
@@ -1760,9 +1711,6 @@ class TorrentManager:
                 await self.qbittorrent.delete_torrent(
                     job["info_hash"], delete_files=delete_files
                 )
-            # The row is going away: a refused payload retired to the recycle
-            # bin loses its only reference, so reclaim it now (tombstone kept).
-            self._purge_retired_payload(job)
             self.database.delete_torrent_download(download_id)
             return {
                 "id": download_id,
