@@ -350,6 +350,11 @@ class TorrentManager:
                 )
             evidence = dict(job.get("language_evidence") or {})
             evidence["retired_payload"] = result["path"]
+            logger.debug(
+                "Retired refused payload of job %s to %s",
+                job["id"],
+                redact_secrets(str(result["path"])),
+            )
             return self.database.update_torrent_download(
                 job["id"],
                 qbit_state="removed",
@@ -358,7 +363,9 @@ class TorrentManager:
             )
         except Exception as exc:  # noqa: BLE001 - client and storage failures retry durably
             logger.warning(
-                "Rejected payload retirement pending for job %s: %s", job["id"], exc
+                "Rejected payload retirement pending for job %s: %s",
+                job["id"],
+                redact_secrets(str(exc)),
             )
             return self.database.update_torrent_download(
                 job["id"], qbit_state="recycle_pending"
@@ -375,6 +382,12 @@ class TorrentManager:
         note = "payload retained on the read-only download mount for review"
         evidence = dict(job.get("language_evidence") or {})
         evidence["retired_payload"] = str(job["content_path"])
+        logger.debug(
+            "Job %s: %s at %s",
+            job["id"],
+            note,
+            redact_secrets(str(job["content_path"])),
+        )
         return self.database.update_torrent_download(
             job["id"],
             qbit_state="review_required",
@@ -630,6 +643,11 @@ class TorrentManager:
             slots = self._covered_slot_identities(failed)
             if not slots or not slots.issubset(downloaded):
                 continue
+            logger.debug(
+                "Marked failed job %s as replaced by %s (all covered slots owned)",
+                failed["id"],
+                redact_secrets(title),
+            )
             self.database.update_torrent_download(
                 failed["id"],
                 message=redact_secrets(
@@ -1695,6 +1713,13 @@ class TorrentManager:
                 job, content, f"No useful books could be imported: {exc}"
             )
         except Exception as exc:
+            logger.error(
+                "Import of download %s (%s) failed: %s",
+                job["id"],
+                redact_secrets(str(job.get("title") or "")),
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                exc_info=True,
+            )
             self.database.update_torrent_download(
                 job["id"],
                 status="failed",

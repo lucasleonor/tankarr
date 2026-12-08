@@ -156,14 +156,17 @@ async def test_seed_action_keeps_refused_torrent_in_client_and_payload_in_place(
 
 @pytest.mark.asyncio
 async def test_remove_after_import_action_removes_torrent_and_recycles_payload(
-    tmp_path,
+    tmp_path, caplog
 ):
     # R8: under "remove_after_import" the refusal path keeps today's behavior —
     # detach from the client without deleting files, move the payload to the
     # service recycle bin, and say so in the job message.
+    import logging
+
     database, manager, qbit, job, content = context(tmp_path)
     manager.service.settings.torrent_completed_action = "remove_after_import"
-    failed = await manager._refuse_import(job, content, REFUSAL_MESSAGE)
+    with caplog.at_level(logging.DEBUG):
+        failed = await manager._refuse_import(job, content, REFUSAL_MESSAGE)
     assert failed["status"] == "failed"
     assert failed["qbit_state"] == "removed"
     assert qbit.deleted == [(job["info_hash"], False)]
@@ -171,6 +174,14 @@ async def test_remove_after_import_action_removes_torrent_and_recycles_payload(
     assert (retired / "v1.cbz").read_bytes() == b"retained bytes"
     assert not content.exists()
     assert "recycle bin" in failed["message"]
+    # The successful retirement is a debug line naming the job and the bin
+    # entry; the refusal itself stays a warning.
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    )
+    assert "Retired refused payload of job" in debug_text
 
 
 @pytest.mark.asyncio
