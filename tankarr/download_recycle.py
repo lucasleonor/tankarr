@@ -227,15 +227,52 @@ def _operation_id(job_id: int, relative: Path, attempt_key: str | None = None) -
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
+def _checked_plain_rename(
+    parent_fd: int, source: str, recycle_fd: int, target: str
+) -> None:
+    """Plain rename guarded by an existence check, for filesystems where both
+    renameat2(RENAME_NOREPLACE) and hard links are unavailable."""
+    try:
+        os.stat(target, dir_fd=recycle_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), target)
+    os.rename(source, target, src_dir_fd=parent_fd, dst_dir_fd=recycle_fd)
+
+
 def _rename_payload(parent_fd: int, source: str, recycle_fd: int, target: str) -> None:
     rename = _linux_renameat2()
     if rename is None:
         raise OSError(
             errno.ENOTSUP, "Download recycling requires atomic no-overwrite rename"
         )
-    if rename(parent_fd, os.fsencode(source), recycle_fd, os.fsencode(target), 1) != 0:
-        error = ctypes.get_errno()
+    if rename(parent_fd, os.fsencode(source), recycle_fd, os.fsencode(target), 1) == 0:
+        return
+    error = ctypes.get_errno()
+    if error not in {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
         raise OSError(error, os.strerror(error), target)
+    # overlayfs and NFS report EINVAL where renameat2(RENAME_NOREPLACE) is
+    # unsupported; mirror archive.publish_without_overwrite and fall back to
+    # link+unlink for regular files, or a checked plain rename otherwise.
+    info = os.stat(source, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        _checked_plain_rename(parent_fd, source, recycle_fd, target)
+        return
+    try:
+        os.link(
+            source,
+            target,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=recycle_fd,
+            follow_symlinks=False,
+        )
+    except OSError as exc:
+        if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM}:
+            raise
+        _checked_plain_rename(parent_fd, source, recycle_fd, target)
+    else:
+        os.unlink(source, dir_fd=parent_fd)
 
 
 def _timestamp(value: object) -> datetime:
