@@ -580,7 +580,7 @@ export default function ActivityPage() {
                     : busyRelease.chapter_hint
                       ? t("Chapter {number}", { number: busyRelease.chapter_hint })
                       : t("Release"),
-                  pill: torrentPill(busyRelease.status),
+                  pill: torrentPill(busyRelease),
                   progress: busyRelease.progress,
                   message: "",
                 }
@@ -631,7 +631,7 @@ export default function ActivityPage() {
                   <table className="table responsive-list-table queue-table">
                     <tbody>
                       {entry.torrents.map((job) => {
-                        const rowPill = torrentPill(job.status);
+                        const rowPill = torrentPill(job);
                         const books = releaseBooks(job);
                         const importedBooks = books.filter((book) => book.imported).length;
                         return (
@@ -789,7 +789,7 @@ export default function ActivityPage() {
                         );
                       })}
                       {rows.map((job) => {
-                        const rowPill = jobStatusPill(job.status);
+                        const rowPill = torrentPill(job);
                         return (
                           <tr key={`job-${job.id}`} className="queue-item-row">
                             <td className="col-select" data-label={t("Select")}>
@@ -933,11 +933,27 @@ function releaseBooks(job: TorrentDownload): { label: string; imported: boolean 
   return [];
 }
 
-function torrentPill(status: string) {
-  if (status === "completed") return { kind: "info", label: t("Downloaded") };
-  if (status === "checking") return { kind: "info", label: t("Checking") };
-  if (status === "partial") return { kind: "warn", label: t("Partial") };
-  return jobStatusPill(status);
+// Anything with a status, a message and language evidence (a torrent release
+// or a chapter job) can ask for its pill.
+type PillJob = {
+  status: string;
+  message?: string | null;
+  language_evidence?: Record<string, unknown> | null;
+};
+
+// A failed import refusal is a decision, not a failure: the import said
+// "Import refused…" or the language evidence verdict asked for a review.
+function isImportRefusal(job: PillJob): boolean {
+  if (job.message?.startsWith("Import refused")) return true;
+  return job.language_evidence?.verdict === "review";
+}
+
+function torrentPill(job: PillJob) {
+  if (job.status === "completed") return { kind: "info", label: t("Downloaded") };
+  if (job.status === "checking") return { kind: "info", label: t("Checking") };
+  if (job.status === "partial") return { kind: "warn", label: t("Partial") };
+  if (job.status === "failed" && isImportRefusal(job)) return { kind: "danger", label: t("Rejected") };
+  return jobStatusPill(job.status);
 }
 
 type ForceImportOptions = {
