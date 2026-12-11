@@ -4165,31 +4165,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/torrents/{download_id}/import")
     async def import_torrent_download(download_id: int, request: TorrentImportRequest):
-        kwargs = {
-            "confirm_language": request.confirm_language,
-            "skip_unnumbered": request.skip_unnumbered,
-            "selected_paths": (
-                set(request.selected_paths)
-                if request.selected_paths is not None
-                else None
-            ),
-            "assigned": {
-                book.path: {"volume": book.volume, "chapter": book.chapter}
-                for book in request.assigned or []
-            }
-            or None,
-            "force": request.force,
-            "replace_paths": (
-                set(request.replace_paths)
-                if request.replace_paths is not None
-                else None
-            ),
-        }
         try:
-            # The job stays synchronous from the backend's perspective; the UI
-            # fires the request in the background so it stays usable while a
-            # big force import runs.
-            download = await torrents.import_now(download_id, **kwargs)
+            download = await torrents.import_now(
+                download_id,
+                confirm_language=request.confirm_language,
+                skip_unnumbered=request.skip_unnumbered,
+                selected_paths=(
+                    set(request.selected_paths)
+                    if request.selected_paths is not None
+                    else None
+                ),
+                assigned={
+                    book.path: {"volume": book.volume, "chapter": book.chapter}
+                    for book in request.assigned or []
+                }
+                or None,
+                force=request.force,
+                replace_paths=(
+                    set(request.replace_paths)
+                    if request.replace_paths is not None
+                    else None
+                ),
+            )
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(
