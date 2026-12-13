@@ -10,10 +10,12 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from tankarr.http import async_client
+from tankarr.metrics import external_request_resource, record_external_request
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 SearchDiagnostic = dict[str, str]
@@ -176,6 +178,8 @@ class ProviderHTTP:
         extra: dict[str, Any] = {}
         if timeout is not None:
             extra["timeout"] = httpx.Timeout(timeout)
+        host = urlsplit(url).hostname or ""
+        resource = external_request_resource(url)
         for attempt in range(self.max_attempts):
             total_rate_wait += await self.limiter.acquire(priority)
             started = asyncio.get_running_loop().time()
@@ -190,12 +194,20 @@ class ProviderHTTP:
                     **extra,
                 )
             except httpx.TransportError as exc:
+                record_external_request(
+                    host,
+                    "timeout"
+                    if isinstance(exc, httpx.TimeoutException)
+                    else "transport_error",
+                    resource,
+                )
                 last_error = f"{type(exc).__name__}: {exc}"
                 if not retry_timeouts and isinstance(exc, httpx.TimeoutException):
                     break
                 if attempt + 1 < self.max_attempts:
                     await asyncio.sleep(self._retry_delay(attempt, None))
                 continue
+            record_external_request(host, str(response.status_code), resource)
             network_seconds = asyncio.get_running_loop().time() - started
             if response.status_code in RETRYABLE_STATUS_CODES:
                 last_error = f"HTTP {response.status_code} from {url}"
