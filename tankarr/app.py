@@ -5604,9 +5604,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/system/komga/refresh")
     async def refresh_komga_now():
         if not service.komga_refresh_status()["enabled"]:
+            logger.warning("Manual Komga refresh refused: Komga is not configured")
             raise HTTPException(status_code=409, detail="Komga is not configured")
         result = await service.refresh_komga_library(reason="manual")
         if not result.get("ready"):
+            logger.warning(
+                "Manual Komga refresh refused (502): %s",
+                redact_secrets(str(result.get("error") or result)),
+            )
             raise HTTPException(status_code=502, detail=result)
         return result
 
@@ -5631,6 +5636,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             minimum = normalize_log_level(level) if level else None
         except ValueError as exc:
+            logger.debug(
+                "Log tail rejected: invalid level %s", redact_secrets(str(level))
+            )
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"lines": await run_api_blocking(tail_log, settings, lines, minimum)}
 
@@ -5640,6 +5648,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         known = {item["name"] for item in await run_api_blocking(log_files, settings)}
         path = log_directory(settings) / name
         if name not in known or not path.is_file():
+            logger.debug(
+                "Log download refused: unknown log file %s", redact_secrets(name)
+            )
             raise HTTPException(status_code=404, detail="Unknown log file")
         return FileResponse(
             path,
@@ -5656,6 +5667,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with backup_lock:
                 return await asyncio.to_thread(backups.create)
         except (sqlite3.Error, OSError, ValueError, TimeoutError) as exc:
+            logger.error(
+                "Backup creation failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=500,
                 detail=f"Backup failed ({type(exc).__name__}); check storage and permissions",
@@ -5667,6 +5684,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with backup_lock:
                 return await asyncio.to_thread(backups.verify, name)
         except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            logger.warning(
+                "Backup verify failed for %s: %s: %s",
+                redact_secrets(name),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(409, "Backup is missing or failed validation") from exc
 
     @app.get("/api/system/backups/{name}/download")
@@ -5676,6 +5699,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             path = backups.export_path(name)
         except (ValueError, OSError) as exc:
+            logger.debug("Backup download refused: %s not found", redact_secrets(name))
             raise HTTPException(404, "Backup not found") from exc
         return FileResponse(
             path,
@@ -5732,10 +5756,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             applied = update_settings(settings, database, changes)
         except ValueError as exc:
+            logger.warning(
+                "Settings update rejected 400: %s (requested keys: %s)",
+                redact_secrets(str(exc)),
+                sorted(changes),
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         refresh = None
         if "log_level" in applied:
             apply_log_level(settings)
+            logger.info("Log level changed to %s via settings", settings.log_level)
         if settings.metadata_enabled and not metadata_was_enabled:
             refresh = metadata.start_bulk_refresh(force=True)
         if {
@@ -5757,8 +5787,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if monitor_fields.intersection(applied):
             if monitor_was_enabled or monitor.task is not None:
                 await monitor.stop()
+                logger.info(
+                    "Monitor stopped after settings change (interval=%ss)",
+                    settings.monitor_interval_seconds,
+                )
             if settings.monitor_enabled:
                 await monitor.start()
+                logger.info(
+                    "Monitor started after settings change (interval=%ss)",
+                    settings.monitor_interval_seconds,
+                )
         provider_fields = {
             "suwayomi_enabled",
             "suwayomi_url",
@@ -5786,6 +5824,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await suwayomi_runtime.stop()
             elif suwayomi_runtime.installed() and changed and suwayomi_runtime.running:
                 await suwayomi_runtime.stop()
+                logger.info(
+                    "Managed Suwayomi restart task started after settings change"
+                )
                 asyncio.create_task(
                     start_managed_suwayomi(), name="tankarr-suwayomi-restart"
                 )
@@ -5794,6 +5835,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 and settings.suwayomi_idle_shutdown_minutes <= 0
                 and not suwayomi_runtime.running
             ):
+                logger.info(
+                    "Managed Suwayomi restart task started after settings change"
+                )
                 asyncio.create_task(
                     start_managed_suwayomi(), name="tankarr-suwayomi-restart"
                 )
@@ -5843,6 +5887,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         )
                         service.last_komga_library_alignment = alignment
 
+                logger.info(
+                    "Komga full sync task started (tankarr-komga-full-sync) "
+                    "after settings change"
+                )
                 task = asyncio.create_task(
                     synchronize_reader(), name="tankarr-komga-full-sync"
                 )
@@ -5864,6 +5912,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or "komga_refresh_interval_minutes" in applied
         ):
             service.reset_komga_refresh_schedule()
+        logger.info("Settings updated; applied keys: %s", sorted(applied))
         return {
             "applied": applied,
             "settings": settings_view(settings, database),
@@ -5901,6 +5950,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/settings/test/reader")
     async def test_reader(changes: dict[str, object] | None = None):
+        result = await _probe_reader(changes)
+        logger.debug(
+            "Settings probe reader -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
+
+    async def _probe_reader(changes: dict[str, object] | None = None):
         allowed = {
             "reader_kind",
             "reader_url",
@@ -6021,6 +6079,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _require_managed_suwayomi() -> None:
         if not settings.suwayomi_managed:
+            logger.warning(
+                "Suwayomi action refused: managed mode is off (external mode)"
+            )
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -6041,8 +6102,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 async with suwayomi_runtime.retain():
                     yield
             except SuwayomiRuntimeBusy as exc:
+                logger.warning(
+                    "Suwayomi action refused/failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except SuwayomiRuntimeError as exc:
+                logger.warning(
+                    "Suwayomi action refused/failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         return _session()
@@ -6077,14 +6148,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             await suwayomi_runtime.install()
         except SuwayomiRuntimeBusy as exc:
+            logger.warning(
+                "Suwayomi action install refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except SuwayomiRuntimeError as exc:
+            logger.warning(
+                "Suwayomi action install refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         ready = await suwayomi_runtime.wait_ready()
         defaults: list[str] = []
         if ready:
             await _adopt_managed_suwayomi()
             defaults = await install_language_catalogue()
+        logger.info("Suwayomi action install succeeded (ready=%s)", ready)
         return {
             **_suwayomi_runtime_status(),
             "ready": ready,
@@ -6095,18 +6177,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def suwayomi_restart():
         _require_managed_suwayomi()
         if not suwayomi_runtime.installed():
+            logger.warning("Suwayomi action restart refused: Suwayomi is not installed")
             raise HTTPException(status_code=409, detail="Suwayomi is not installed")
         try:
             await suwayomi_runtime.restart()
         except SuwayomiRuntimeError as exc:
+            logger.warning(
+                "Suwayomi action restart refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         ready = await suwayomi_runtime.wait_ready()
+        logger.info("Suwayomi action restart succeeded (ready=%s)", ready)
         return {**_suwayomi_runtime_status(), "ready": ready}
 
     @app.post("/api/system/suwayomi/stop")
     async def suwayomi_stop():
         _require_managed_suwayomi()
         await suwayomi_runtime.stop(operator=True)
+        logger.info("Suwayomi action stop succeeded")
         return _suwayomi_runtime_status()
 
     @app.get("/api/system/suwayomi/extensions")
@@ -6129,6 +6219,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - surface the engine's error
+            logger.warning(
+                "Suwayomi action list-extensions refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         return {"extensions": extensions, "count": len(extensions)}
 
@@ -6141,6 +6236,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Suwayomi action list-languages refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         return {"languages": languages}
 
@@ -6189,6 +6289,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _require_managed_suwayomi()
         pkg_name = str(payload.get("pkg_name") or "").strip()
         if not pkg_name.startswith("eu.kanade.tachiyomi.extension."):
+            logger.warning(
+                "Suwayomi action extension-toggle refused 400: unknown extension "
+                "package %s",
+                redact_secrets(pkg_name),
+            )
             raise HTTPException(status_code=400, detail="Unknown extension package")
         try:
             async with _managed_suwayomi_session():
@@ -6198,7 +6303,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - surface the engine's error
+            logger.warning(
+                "Suwayomi action extension-toggle refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
+        logger.info(
+            "Suwayomi action extension-toggle succeeded (pkg_name=%s installed=%s)",
+            pkg_name,
+            bool(payload.get("installed", True)),
+        )
         return result
 
     @app.post("/api/system/suwayomi/test")
@@ -6219,6 +6334,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Suwayomi action test-sources refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         selected_ids = {str(item) for item in settings.suwayomi_source_id_set}
         candidates = [
@@ -6292,11 +6412,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if selected is None:
             for item in probe_registry.values():
                 await item.aclose()
-            return {
+            result = {
                 "ok": False,
                 "provider": provider_name,
                 "error": f"{provider_name} is disabled",
             }
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         timeout = 30.0
         try:
             details = await asyncio.wait_for(selected.healthcheck(), timeout=timeout)
@@ -6321,13 +6448,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ):
                     if key in details:
                         result[key] = details[key]
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
             return result
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {
+            result = {
                 "ok": False,
                 "provider": provider_name,
                 "error": f"{type(exc).__name__}: {exc}"[:300],
             }
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         finally:
             for item in probe_registry.values():
                 await item.aclose()
@@ -6350,9 +6490,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = ProwlarrClient(candidate)
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
+        logger.debug(
+            "Settings probe prowlarr -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/internet-archive")
     async def test_internet_archive(changes: dict[str, object] | None = None):
@@ -6364,9 +6510,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = InternetArchiveClient(candidate)
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe internet-archive -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/komga")
     async def test_komga_shortcut(changes: dict[str, object] | None = None):
@@ -6387,12 +6539,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not candidate.komga_link_enabled:
-            return {"ok": False, "error": "Komga shortcut is disabled"}
+            result = {"ok": False, "error": "Komga shortcut is disabled"}
+            logger.debug(
+                "Settings probe komga -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         probe_client = KomgaClient(candidate)
         try:
-            return await probe_client.probe_catalogue()
+            result = await probe_client.probe_catalogue()
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
+        logger.debug(
+            "Settings probe komga -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/qbittorrent")
     async def test_qbittorrent(changes: dict[str, object] | None = None):
@@ -6415,13 +6579,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = QBitTorrentClient(candidate)
         if not probe_client.configured:
-            return {"ok": False, "error": "qBittorrent is not configured"}
+            result = {"ok": False, "error": "qBittorrent is not configured"}
+            logger.debug(
+                "Settings probe qbittorrent -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe qbittorrent -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/sabnzbd")
     async def test_sabnzbd(changes: dict[str, object] | None = None):
@@ -6440,15 +6616,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = SABnzbdClient(candidate)
         if not probe_client.configured:
-            return {"ok": False, "error": "SABnzbd is not configured"}
+            result = {"ok": False, "error": "SABnzbd is not configured"}
+            logger.debug(
+                "Settings probe sabnzbd -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
             result = await probe_client.probe()
             await probe_client.ensure_category()
-            return result
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe sabnzbd -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/ntfy")
     async def test_ntfy(changes: dict[str, object] | None = None):
@@ -6460,7 +6647,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await Notifier(candidate).test_delivery()
+        result = await Notifier(candidate).test_delivery()
+        logger.debug(
+            "Settings probe ntfy -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/notifications/{channel}")
     async def test_notification_channel(
@@ -6473,7 +6666,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             candidate = preview_settings(settings, changes or {}, allowed=set(allowed))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await Notifier(candidate).test_delivery(channel)
+        result = await Notifier(candidate).test_delivery(channel)
+        logger.debug(
+            "Settings probe notifications/%s -> ok=%s error=%s",
+            channel,
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/metadata/{source_name}")
     async def test_metadata_source(
@@ -6496,20 +6696,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not selected.configured:
             for source in sources:
                 await source.aclose()
-            return {"ok": False, "error": selected.unavailable_reason}
+            result = {"ok": False, "error": selected.unavailable_reason}
+            logger.debug(
+                "Settings probe metadata/%s -> ok=%s error=%s",
+                source_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
             query = "one piece" if source_name in SPINE_SOURCE_FLAGS else "one"
             results = await selected.search_series(query, limit=1)
             if source_name in SPINE_SOURCE_FLAGS and not results:
-                return {
+                result = {
                     "ok": False,
                     "error": f"{selected.label} answered but returned no results",
                 }
-            return {"ok": True, "source": selected.label, "results": len(results)}
+            else:
+                result = {"ok": True, "source": selected.label, "results": len(results)}
         except httpx.HTTPStatusError as exc:
             # The status alone tells the operator whether the key is wrong
             # (401/403), the daily quota is spent (429) or the service is down.
-            return {
+            result = {
                 "ok": False,
                 "error": (
                     f"{selected.label} answered HTTP {exc.response.status_code}"
@@ -6517,13 +6725,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
             }
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {
+            result = {
                 "ok": False,
                 "error": f"{type(exc).__name__}: metadata API request failed",
             }
         finally:
             for source in sources:
                 await source.aclose()
+        logger.debug(
+            "Settings probe metadata/%s -> ok=%s error=%s",
+            source_name,
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.patch("/api/manga/{manga_id}/chapters/{chapter_id}/monitored")
     async def set_chapter_monitored(
@@ -6585,6 +6800,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileExistsError as exc:
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=409 %s",
+                upload_id,
+                redact_secrets(path),
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             message = str(exc)
@@ -6594,8 +6815,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status = 507
             else:
                 status = 400
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=%s %s",
+                upload_id,
+                redact_secrets(path),
+                status,
+                redact_secrets(message),
+            )
             raise HTTPException(status_code=status, detail=message) from exc
         except OSError as exc:
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=507 %s",
+                upload_id,
+                redact_secrets(path),
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=507, detail=f"Import upload could not be stored: {exc}"
             ) from exc
@@ -6621,20 +6855,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def start_import(request: ImportRequest):
         try:
             service.assert_mutations_allowed()
-            return importer.start(
+            result = importer.start(
                 [group.model_dump() for group in request.groups], request.language
             )
+            logger.info(
+                "Import started: %s group(s) language=%s",
+                len(request.groups),
+                request.language,
+            )
+            return result
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except FileNotFoundError as exc:
+            logger.warning(
+                "Import start refused 404: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except KeyError as exc:
+            logger.warning("Import start refused 404: target series not found")
             raise HTTPException(
                 status_code=404, detail="Target series not found"
             ) from exc
         except ValueError as exc:
+            logger.warning(
+                "Import start refused 400: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
+            logger.warning(
+                "Import start refused 409 (already running): %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/manga/{manga_id}/manual-import", status_code=201)
@@ -6653,10 +6909,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 confirm_language=request.confirm_language,
             )
         except KeyError as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except FileNotFoundError as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except LanguageReviewRequired as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s (evidence: %s)",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+                redact_secrets(str(exc.evidence)),
+            )
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -6665,6 +6943,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             ) from exc
         except (ValueError, RuntimeError) as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/import/status")
@@ -6734,6 +7019,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 manga_id, {CATALOGUE_SOURCE: external_id}
             )
 
+        logger.info(
+            "Scheduled background release-source discovery for manga %s "
+            "(monitor_new=%s, queue_backlog=%s)",
+            manga_id,
+            False,
+            False,
+        )
         schedule_release_source_discovery(
             manga_id, monitor_new=False, queue_backlog=False, before=pin_identity
         )
@@ -6783,6 +7075,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = await readonly_libraries.start_job(
                 root_id, request.kind, groups=groups, monitor=request.monitor
             )
+            logger.info(
+                "Read-only library job started: root=%s kind=%s job_id=%s",
+                root_id,
+                request.kind,
+                job["id"],
+            )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404, detail="Read-only library not found"
@@ -6790,6 +7088,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (FileNotFoundError, ReadOnlyLibraryBusy) as exc:
+            logger.warning(
+                "Read-only library job refused 409 (busy) for root=%s kind=%s: %s: %s",
+                root_id,
+                request.kind,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReadOnlyLibraryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -6837,6 +7142,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             service.assert_mutations_allowed()
             return await monitor.run_cycle()
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Manual monitor run refused (recovery blocked): %s",
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/library/folders/cleanup")
@@ -6870,6 +7179,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def organize_library(dry_run: bool = Query(default=False)):
         result = await service.organize_library(dry_run=dry_run)
         if result["organization_blocked"]:
+            logger.warning(
+                "Library organize refused 409: organization_blocked, warnings=%s",
+                redact_secrets(str(result.get("warnings") or [])),
+            )
             raise HTTPException(status_code=409, detail=result)
         return result
 
@@ -7107,14 +7420,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/system/tasks/{task_id}/run")
     async def run_system_task(task_id: str):
         try:
-            return await tasks.run(task_id)
+            result = await tasks.run(task_id)
+            logger.info("Scheduled task %s started by hand", task_id)
+            return result
         except KeyError as exc:
+            logger.warning(
+                "Run task by hand refused 404: unknown task %s: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail="Unknown task") from exc
         except TaskBusy as exc:
+            logger.warning(
+                "Run task by hand refused 409: %s already running: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=409, detail=f"{exc} is already running"
             ) from exc
         except TaskNotRunnable as exc:
+            logger.warning(
+                "Run task by hand refused 409: %s cannot be started by hand: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=409, detail=f"{exc} cannot be started by hand"
             ) from exc
