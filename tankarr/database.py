@@ -9490,6 +9490,13 @@ class Database:
             ).fetchone()
         return float(row[0]) if row else 0.0
 
+    def list_source_circuits(self) -> list[tuple[str, float]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT source_key, next_retry_at FROM source_circuit"
+            ).fetchall()
+        return [(str(key), float(retry_at)) for key, retry_at in rows]
+
     def record_source_circuit(
         self, source_key: str, *, error: str = "", detail: str = ""
     ) -> float:
