@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import signal
 from contextlib import suppress
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 HOOK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 
@@ -58,9 +61,23 @@ async def run_worker(
         async with asyncio.timeout(timeout):
             await worker.communicate(json.dumps(request).encode())
         if worker.returncode == 75:
+            logger.warning(
+                "Translation hook %s exited rc=75 (temporarily unavailable)",
+                executable.name,
+            )
             raise WorkerUnavailable("Translation worker is temporarily unavailable")
         if worker.returncode:
+            logger.warning(
+                "Translation hook %s exited rc=%s", executable.name, worker.returncode
+            )
             raise ValueError("Translation worker failed")
+    except TimeoutError:
+        logger.warning(
+            "Translation hook %s timed out after %ss; escalated SIGTERM->SIGKILL",
+            executable.name,
+            timeout,
+        )
+        raise
     finally:
         if worker.returncode is None:
             with suppress(ProcessLookupError):

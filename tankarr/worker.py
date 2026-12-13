@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from tankarr.database import Database
 from tankarr.download_tuning import AdaptivePipelineConcurrency
+from tankarr.redaction import redact_secrets
 from tankarr.service import RecoveryBlocked, TankarrService
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class DownloadWorker:
         self._cancel_lock = asyncio.Lock()
         self._stopping = False
         self._stalls = 0
+        self._paused_announced = False
         self._successful_import_since_drain = False
         self._last_job_error: str | None = None
         self.pipeline = AdaptivePipelineConcurrency(
@@ -45,11 +47,19 @@ class DownloadWorker:
         for job_id in self.database.list_queued_job_ids():
             await self.enqueue(job_id)
         self.task = asyncio.create_task(self._run(), name="tankarr-download-worker")
+        logger.info(
+            "Download worker started: %s queued job(s) re-enqueued, %s pipeline slot(s)",
+            len(self.enqueued),
+            self.pipeline.slot_ceiling(),
+        )
 
     async def stop(self) -> None:
         if self.task is None:
             return
         self._stopping = True
+        logger.info(
+            "Download worker stopping (active jobs=%s)", sorted(self._active_tasks)
+        )
         self.task.cancel()
         try:
             await self.task
@@ -65,6 +75,7 @@ class DownloadWorker:
 
     async def enqueue(self, job_id: int) -> None:
         if job_id in self.enqueued:
+            logger.debug("Enqueue of job %s skipped: already enqueued", job_id)
             return
         self.enqueued.add(job_id)
         await self.queue.put(job_id)
@@ -107,7 +118,14 @@ class DownloadWorker:
 
     async def _wait_for_downloads(self) -> None:
         while self._downloads_paused():
+            if not self._paused_announced:
+                self._paused_announced = True
+                logger.info(
+                    "Downloads paused by settings; %s slot(s) waiting",
+                    self.pipeline.slot_ceiling(),
+                )
             await asyncio.sleep(0.5)
+        self._paused_announced = False
 
     def _pipeline_depth(self) -> int:
         provider = getattr(self.service, "provider", None)
@@ -175,6 +193,11 @@ class DownloadWorker:
                 async with self._selection_lock:
                     task = self._active_tasks.get(job_id)
                     if task is not None and not task.done():
+                        logger.warning(
+                            "Job %s removal refused: %s",
+                            job_id,
+                            "The active job is changing state; retry cancellation",
+                        )
                         raise ValueError(
                             "The active job is changing state; retry cancellation"
                         )
@@ -189,6 +212,11 @@ class DownloadWorker:
             }:
                 task = self._active_tasks.get(job_id)
                 if task is not None and not task.done():
+                    logger.warning(
+                        "Job %s removal refused: %s",
+                        job_id,
+                        "The active job is changing state; retry cancellation",
+                    )
                     raise ValueError(
                         "The active job is changing state; retry cancellation"
                     )
@@ -196,11 +224,21 @@ class DownloadWorker:
                 await self.service.discard_download_staging(job_id)
                 return removed
             if job["status"] == "importing":
+                logger.warning(
+                    "Job %s removal refused: %s",
+                    job_id,
+                    "Wait for the atomic library import to finish before removing this job",
+                )
                 raise ValueError(
                     "Wait for the atomic library import to finish before removing this job"
                 )
             task = self._active_tasks.get(job_id)
             if task is None or task.done():
+                logger.warning(
+                    "Job %s removal refused: %s",
+                    job_id,
+                    "The active job is changing state; retry cancellation",
+                )
                 raise ValueError("The active job is changing state; retry cancellation")
 
             # The service lock also guards the short atomic import commit.  If
@@ -209,6 +247,11 @@ class DownloadWorker:
             async with self.service._mutation_lock:
                 current = self.database.get_job(job_id)
                 if current["status"] == "importing":
+                    logger.warning(
+                        "Job %s removal refused: %s",
+                        job_id,
+                        "Wait for the atomic library import to finish before removing this job",
+                    )
                     raise ValueError(
                         "Wait for the atomic library import to finish before removing this job"
                     )
@@ -241,6 +284,12 @@ class DownloadWorker:
     async def _run_slot(self, slot: int) -> None:
         while True:
             await self._wait_for_downloads()
+            if slot >= self._pipeline_depth():
+                logger.debug(
+                    "Pipeline slot %s parked: depth %s < slot; waiting",
+                    slot,
+                    self._pipeline_depth(),
+                )
             while slot >= self._pipeline_depth():
                 await asyncio.sleep(2)
             token = await self.queue.get()
@@ -270,6 +319,11 @@ class DownloadWorker:
                         continue
                     job_id = int(job["id"])
                     if job["status"] != "queued":
+                        logger.debug(
+                            "Queue token %s dropped: job status is %s (not queued)",
+                            token,
+                            job["status"],
+                        )
                         continue
                     processing = asyncio.create_task(
                         self.service.process_download_job(job_id),
@@ -278,6 +332,12 @@ class DownloadWorker:
                     self._active_tasks[job_id] = processing
                     self._active_jobs[job_id] = job
                     self._refresh_current_task()
+                    logger.info(
+                        "Download job %s started (manga_id=%s, source=%s)",
+                        job_id,
+                        job.get("manga_id"),
+                        self._source_key(job),
+                    )
                 try:
                     try:
                         await processing
@@ -285,6 +345,13 @@ class DownloadWorker:
                             completed = self.database.get_job(job_id)
                         except KeyError:
                             completed = None
+                        if completed is not None:
+                            logger.info(
+                                "Download job %s finished: status=%s result_path=%s",
+                                job_id,
+                                completed.get("status"),
+                                redact_secrets(str(completed.get("result_path") or "")),
+                            )
                         if (
                             completed is not None
                             and completed.get("status") == "completed"
@@ -304,9 +371,18 @@ class DownloadWorker:
                                 float(completed.get("next_retry_at") or 0)
                                 <= datetime.now(UTC).timestamp()
                             )
+                            logger.debug(
+                                "Download job %s re-queued after transient failure (next_retry_at=%s, stalled=%s)",
+                                job_id,
+                                completed.get("next_retry_at"),
+                                stalled,
+                            )
                     except asyncio.CancelledError:
                         if self._stopping:
                             raise
+                        logger.warning(
+                            "Download job %s task cancelled outside shutdown", job_id
+                        )
                     except Exception as exc:  # noqa: BLE001 - one job must never end the slot
                         # Everything a job can do wrong is handled inside
                         # process_download_job; what escapes (a library that
@@ -324,6 +400,10 @@ class DownloadWorker:
                 except RecoveryBlocked:
                     # A runtime recovery failure must not kill the long-lived
                     # worker task or mutate the queued job.
+                    logger.warning(
+                        "Download job %s: recovery blocked (RecoveryBlocked); backing off",
+                        job_id,
+                    )
                     stalled = True
                     continue
             finally:
@@ -359,12 +439,22 @@ class DownloadWorker:
                     if refresh is not None:
                         try:
                             await refresh(reason="download_queue_drained")
-                        except Exception:  # noqa: BLE001 - maintenance retries it
-                            pass
+                        except Exception as exc:  # noqa: BLE001 - maintenance retries it
+                            logger.warning(
+                                "Post-drain Komga refresh failed: %s",
+                                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                            )
                 self.queue.task_done()
                 if stalled:
                     self._stalls += 1
-                    await asyncio.sleep(min(30.0, float(2 ** min(self._stalls, 5))))
+                    backoff = min(30.0, float(2 ** min(self._stalls, 5)))
+                    logger.warning(
+                        "Download worker stalled (stall #%s); backing off %ss. last_job_error=%s",
+                        self._stalls,
+                        backoff,
+                        redact_secrets(self._last_job_error or "none"),
+                    )
+                    await asyncio.sleep(backoff)
                 else:
                     self._stalls = 0
                 if idle and remaining:

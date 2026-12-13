@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from urllib.parse import urlsplit
 
 from tankarr.chapter_mapping import canonical_number
 from tankarr.languages import SUPPORTED_LANGUAGE_CODES, normalize_language_code
+from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_fallback_languages(raw: str) -> str:
@@ -60,6 +64,10 @@ def source_mapping_language(
 
     preferred_code = str(preferred or "").strip().casefold()
     if not preferred_code:
+        logger.debug(
+            "Translation URL/language validation refused: %s",
+            "no series language configured",
+        )
         raise ValueError("Source does not support the series language")
     languages: list[str] = []
     for item in offered or []:
@@ -70,6 +78,11 @@ def source_mapping_language(
         return preferred_code
     if translation_enabled:
         return languages[0]
+    logger.debug(
+        "Translation URL/language validation refused: source languages %s do not include %s",
+        languages,
+        preferred_code,
+    )
     raise ValueError("Source does not support the series language")
 
 
@@ -135,6 +148,10 @@ def validate_translation_url(value: str) -> str:
         or parsed.query
         or parsed.fragment
     ):
+        logger.debug(
+            "Translation URL/language validation refused: %s must use HTTP(S) without credentials, query or fragment",
+            redact_secrets(value),
+        )
         raise ValueError(
             "Translation URLs must use HTTP(S), without credentials, query or fragment"
         )

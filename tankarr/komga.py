@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import posixpath
 from collections.abc import Callable, Iterable
@@ -14,6 +15,9 @@ import httpx
 
 from tankarr.config import Settings
 from tankarr.http import async_client
+from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 class KomgaReconciliationError(RuntimeError):
@@ -184,6 +188,12 @@ class KomgaClient:
                         artwork_uploaded += 1
                     receipt["ok"] = True
                 except Exception as exc:  # noqa: BLE001 - preserve partial receipts
+                    logger.warning(
+                        "Komga metadata update failed for %s %s: %s",
+                        kind,
+                        target_id,
+                        redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                    )
                     receipt["ok"] = False
                     receipt["error"] = f"{type(exc).__name__}: {exc}"[:1000]
                 receipts.append(receipt)
@@ -332,6 +342,11 @@ class KomgaClient:
                     details.append(f"{len(missing)} missing")
                 if unhashed:
                     details.append(f"{len(unhashed)} not hashed")
+                logger.warning(
+                    "Komga did not align %s expected books before the deadline (%s)",
+                    len(targets),
+                    ", ".join(details),
+                )
                 raise KomgaReconciliationError(
                     "Komga did not align expected books before the deadline ("
                     + ", ".join(details)
@@ -566,6 +581,11 @@ class KomgaClient:
             unexpected_books = initial_deleted_books - targets
             unexpected_series = initial_deleted_series - target_series
             if unexpected_books or unexpected_series:
+                logger.warning(
+                    "Refusing to empty Komga trash: unexpected records present (%s books, %s series)",
+                    len(unexpected_books),
+                    len(unexpected_series),
+                )
                 raise KomgaReconciliationError(
                     self._unexpected_trash_message(unexpected_books, unexpected_series)
                 )
@@ -604,12 +624,20 @@ class KomgaClient:
             unexpected_books = deleted_books - targets
             unexpected_series = deleted_series - target_series
             if unexpected_books or unexpected_series:
+                logger.warning(
+                    "Refusing to empty Komga trash: unexpected records present (%s books, %s series)",
+                    len(unexpected_books),
+                    len(unexpected_series),
+                )
                 raise KomgaReconciliationError(
                     self._unexpected_trash_message(unexpected_books, unexpected_series)
                 )
             missing_transitions = initial_target_ids - deleted_book_ids
             missing_series = expected_deleted_series - deleted_series
             if active_books & targets or missing_transitions or missing_series:
+                logger.warning(
+                    "Refusing to empty Komga trash: scan finished but not every authorized book/series transitioned to trash"
+                )
                 raise KomgaReconciliationError(
                     "Komga completed its task queue without proving every "
                     "authorized active book/series transitioned to trash"
@@ -639,6 +667,11 @@ class KomgaClient:
             unexpected_books = deleted_books - targets
             unexpected_series = deleted_series - target_series
             if unexpected_books or unexpected_series:
+                logger.warning(
+                    "Refusing to empty Komga trash: unexpected records present (%s books, %s series)",
+                    len(unexpected_books),
+                    len(unexpected_series),
+                )
                 raise KomgaReconciliationError(
                     self._unexpected_trash_message(unexpected_books, unexpected_series)
                 )
@@ -655,6 +688,9 @@ class KomgaClient:
                 stable_deleted_books != deleted_books
                 or stable_deleted_series != deleted_series
             ):
+                logger.warning(
+                    "Refusing to empty Komga trash: trash changed during the purge window"
+                )
                 raise KomgaReconciliationError(
                     "Komga trash changed during the guarded purge window; retrying "
                     "instead of emptying it"
@@ -675,6 +711,9 @@ class KomgaClient:
                 if not remaining_books and not remaining_series:
                     break
                 if monotonic() >= deadline:
+                    logger.warning(
+                        "Refusing to empty Komga trash: records remain after empty-trash"
+                    )
                     raise KomgaReconciliationError(
                         "Komga accepted empty-trash but unavailable records remain"
                     )
@@ -705,21 +744,33 @@ class KomgaClient:
                 (item for item in libraries if item.get("id") == library_id), None
             )
             if library is None:
+                logger.warning(
+                    "Komga library resolution failed: configured id %s does not exist",
+                    library_id,
+                )
                 raise KomgaReconciliationError(
                     f"Configured Komga library does not exist: {library_id}"
                 )
         elif len(libraries) == 1:
             library = libraries[0]
         else:
+            logger.warning(
+                "Komga library resolution failed: zero or multiple libraries and no configured id"
+            )
             raise KomgaReconciliationError(
                 "Set TANKARR_KOMGA_LIBRARY_ID when Komga has zero or multiple libraries"
             )
         if library.get("unavailable"):
+            logger.warning(
+                "Komga library resolution failed: library root unavailable (%s)",
+                library.get("name"),
+            )
             raise KomgaReconciliationError(
                 f"Komga reports library root unavailable: {library.get('name')}"
             )
         root = str(library.get("root") or "")
         if not root.startswith("/"):
+            logger.warning("Komga library resolution failed: unsafe or missing root")
             raise KomgaReconciliationError(
                 f"Komga library has an unsafe or missing root: {root!r}"
             )
@@ -747,6 +798,10 @@ class KomgaClient:
         )
         response.raise_for_status()
         library.update(updates)
+        logger.debug(
+            "Komga library policy enforced for library %s (hashFiles/emptyTrashAfterScan/scan disabled)",
+            library["id"],
+        )
         return True
 
     async def _list_books(

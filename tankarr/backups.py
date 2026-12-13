@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -20,7 +21,10 @@ from typing import Any
 
 from tankarr.archive import fsync_directory, publish_without_overwrite, sha256
 from tankarr.config import Settings
+from tankarr.redaction import redact_secrets
 from tankarr.settings_store import SETTINGS_WRITE_LOCK
+
+logger = logging.getLogger(__name__)
 
 BUNDLE_FORMAT = "tankarr-application-v1"
 BUNDLE_FILES = frozenset(
@@ -91,6 +95,9 @@ class DatabaseBackups:
                 source.backup(destination, pages=1024, progress=progress, sleep=0.05)
                 if destination.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                     raise sqlite3.DatabaseError("Backup integrity check failed")
+            except (TimeoutError, sqlite3.DatabaseError) as exc:
+                logger.warning("Backup copy aborted: %s", redact_secrets(str(exc)))
+                raise
             finally:
                 destination.close()
         finally:
@@ -129,9 +136,16 @@ class DatabaseBackups:
                 obsolete_count = max(0, len(previous) - (self.retain - 1))
                 for stale, _info in previous[:obsolete_count]:
                     stale.unlink(missing_ok=True)
+                size = target.stat().st_size
+                logger.info(
+                    "Database backup created: %s (%s bytes, %s old backup(s) pruned)",
+                    target.name,
+                    size,
+                    obsolete_count,
+                )
                 return {
                     "name": target.name,
-                    "size": target.stat().st_size,
+                    "size": size,
                     "verified": True,
                     "backups": self.list(),
                 }
@@ -238,11 +252,20 @@ class ApplicationBackups:
                 ):
                     source = self.settings.data_dir / name
                     if source.is_symlink():
+                        logger.warning(
+                            "Application backup refused: symlinked configuration file: %s",
+                            name,
+                        )
                         raise ValueError(
                             f"Refusing symlinked configuration file: {name}"
                         )
                     if source.exists():
                         if not source.is_file() or source.stat().st_size > 32 * 1024**2:
+                            logger.warning(
+                                "Application backup refused: invalid or oversized "
+                                "configuration file: %s",
+                                name,
+                            )
                             raise ValueError(
                                 f"Invalid or oversized configuration file: {name}"
                             )
@@ -255,6 +278,10 @@ class ApplicationBackups:
                     total > MAX_BUNDLE_BYTES
                     or shutil.disk_usage(work).free < total + 64 * 1024**2
                 ):
+                    logger.warning(
+                        "Application backup refused: insufficient space or "
+                        "application backup exceeds 4 GiB"
+                    )
                     raise OSError(
                         "Insufficient space or application backup exceeds 4 GiB"
                     )
@@ -296,11 +323,19 @@ class ApplicationBackups:
                 publish_without_overwrite(bundle, target)
                 fsync_directory(self.directory)
                 previous = [path for path in self._entries() if path != target]
-                for obsolete in previous[: max(0, len(previous) - self.retain + 1)]:
+                pruned = max(0, len(previous) - self.retain + 1)
+                for obsolete in previous[:pruned]:
                     obsolete.unlink()
+                size = target.stat().st_size
+                logger.info(
+                    "Application backup created: %s (%s bytes, %s old backup(s) pruned)",
+                    target.name,
+                    size,
+                    pruned,
+                )
                 return {
                     "name": target.name,
-                    "size": target.stat().st_size,
+                    "size": size,
                     "verified": True,
                     "format": BUNDLE_FORMAT,
                     "contains_secrets": True,
@@ -320,6 +355,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
     if source.is_symlink():
         raise ValueError("Refusing a symlinked database before schema migration")
     if not source.exists() or source.stat().st_size == 0:
+        logger.debug(
+            "Pre-migration backup skipped: %s",
+            "no database" if not source.exists() else "empty database",
+        )
         return None
     effective = settings.model_copy(deep=True)
     # initialize() has not run. Read the old settings table without initializing
@@ -345,6 +384,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
 
 def verify_bundle(path: Path) -> dict[str, Any]:
     if path.is_symlink():
+        logger.warning(
+            "Backup verification failed for %s: backup must not be a symlink",
+            path.name,
+        )
         raise ValueError("Backup must not be a symlink")
     with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
@@ -352,30 +395,58 @@ def verify_bundle(path: Path) -> dict[str, Any]:
         if len(names) != len(set(names)) or set(names) - BUNDLE_FILES - {
             "manifest.json"
         }:
+            logger.warning(
+                "Backup verification failed for %s: duplicate or unexpected paths",
+                path.name,
+            )
             raise ValueError("Backup contains duplicate or unexpected paths")
         if (
             "manifest.json" not in names
             or archive.getinfo("manifest.json").file_size > 64 * 1024
         ):
+            logger.warning(
+                "Backup verification failed for %s: invalid backup manifest",
+                path.name,
+            )
             raise ValueError("Invalid backup manifest")
         if sum(item.file_size for item in entries) > MAX_BUNDLE_BYTES:
+            logger.warning(
+                "Backup verification failed for %s: expanded backup exceeds 4 GiB",
+                path.name,
+            )
             raise ValueError("Expanded backup exceeds 4 GiB")
         manifest = json.loads(archive.read("manifest.json"))
         if not isinstance(manifest, dict):
+            logger.warning(
+                "Backup verification failed for %s: invalid backup manifest",
+                path.name,
+            )
             raise ValueError("Invalid backup manifest")
         files = manifest.get("files")
         if manifest.get("format") != BUNDLE_FORMAT or not isinstance(files, dict):
+            logger.warning(
+                "Backup verification failed for %s: unsupported backup format",
+                path.name,
+            )
             raise ValueError("Unsupported backup format")
         if set(files) != set(names) - {"manifest.json"} or not {
             "tankarr.sqlite3",
             "effective-settings.json",
         } <= set(files):
+            logger.warning(
+                "Backup verification failed for %s: missing required data",
+                path.name,
+            )
             raise ValueError("Backup is missing required data")
         scratch = Path("/var/tmp") if Path("/var/tmp").is_dir() else None
         if (
             shutil.disk_usage(scratch or tempfile.gettempdir()).free
             < archive.getinfo("tankarr.sqlite3").file_size + 64 * 1024**2
         ):
+            logger.warning(
+                "Backup verification failed for %s: insufficient scratch space",
+                path.name,
+            )
             raise OSError("Insufficient scratch space to verify backup database")
         with tempfile.TemporaryDirectory(
             prefix="tankarr-verify-", dir=scratch
@@ -385,6 +456,12 @@ def verify_bundle(path: Path) -> dict[str, Any]:
                 if not isinstance(expected, dict) or archive.getinfo(
                     name
                 ).file_size != expected.get("size"):
+                    logger.warning(
+                        "Backup verification failed for %s: member size differs "
+                        "from manifest: %s",
+                        path.name,
+                        name,
+                    )
                     raise ValueError("Backup member size differs from manifest")
                 digest = hashlib.sha256()
                 with archive.open(name) as source:
@@ -398,10 +475,20 @@ def verify_bundle(path: Path) -> dict[str, Any]:
                         while chunk := source.read(1024 * 1024):
                             digest.update(chunk)
                 if digest.hexdigest() != expected.get("sha256"):
+                    logger.warning(
+                        "Backup verification failed for %s: checksum mismatch: %s",
+                        path.name,
+                        name,
+                    )
                     raise ValueError(f"Backup checksum mismatch: {name}")
             connection = sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)
             try:
                 if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    logger.warning(
+                        "Backup verification failed for %s: database integrity "
+                        "check failed",
+                        path.name,
+                    )
                     raise ValueError("Backup database integrity check failed")
             finally:
                 connection.close()
@@ -417,10 +504,12 @@ def verify_bundle(path: Path) -> dict[str, Any]:
 
 def restore_bundle(bundle: Path, destination: Path) -> dict[str, Any]:
     if bundle.is_symlink():
+        logger.warning("Restore refused: backup must not be a symlink")
         raise ValueError("Backup must not be a symlink")
     bundle = bundle.resolve(strict=True)
     destination = destination.absolute()
     if destination.exists() or destination.is_symlink():
+        logger.warning("Restore refused: destination already exists: %s", destination)
         raise FileExistsError(
             "Restore destination must not exist; active installations are never overwritten"
         )
@@ -464,6 +553,9 @@ def restore_bundle(bundle: Path, destination: Path) -> dict[str, Any]:
                         size != expected["size"]
                         or digest.hexdigest() != expected["sha256"]
                     ):
+                        logger.warning(
+                            "Restore refused: backup changed during restore: %s", name
+                        )
                         raise ValueError(f"Backup changed during restore: {name}")
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -515,12 +607,14 @@ def restore_bundle(bundle: Path, destination: Path) -> dict[str, Any]:
         with restored.open("rb") as handle:
             os.fsync(handle.fileno())
         if sha256(bundle) != original_digest:
+            logger.warning("Restore refused: backup changed during restore")
             raise ValueError("Backup changed during restore")
         with (work / "tankarr.sqlite3").open("rb") as handle:
             os.fsync(handle.fileno())
         fsync_directory(work)
         publish_without_overwrite(work, destination)
         fsync_directory(destination.parent)
+    logger.info("Restore staged to %s (safe mode, automation disabled)", destination)
     return {
         **verified,
         "destination": str(destination),

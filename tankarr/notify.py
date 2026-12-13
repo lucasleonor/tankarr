@@ -303,6 +303,7 @@ class Notifier:
         """Best-effort delivery: a notification failure never fails the caller."""
 
         if not self.configured:
+            logger.debug("Notification event=%s dropped: no channel configured", event)
             return False
         tag_list = (
             tuple(tag.strip() for tag in tags.split(",") if tag.strip())
@@ -330,16 +331,33 @@ class Notifier:
         try:
             response = await channel.deliver(probe)
         except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "Connection test failed for channel %s: %s rejected the test with HTTP %s",
+                channel.name,
+                channel.label,
+                exc.response.status_code,
+            )
             return {
                 "ok": False,
                 "error": f"{channel.label} rejected the test with HTTP {exc.response.status_code}",
             }
         except httpx.RequestError as exc:
+            logger.warning(
+                "Connection test failed for channel %s: unable to reach %s (%s)",
+                channel.name,
+                channel.label,
+                type(exc).__name__,
+            )
             return {
                 "ok": False,
                 "error": f"Unable to reach {channel.label} ({type(exc).__name__})",
             }
         except Exception as exc:  # noqa: BLE001 - probe failure is the result
+            logger.warning(
+                "Connection test failed for channel %s: unable to publish the test (%s)",
+                channel.name,
+                type(exc).__name__,
+            )
             return {
                 "ok": False,
                 "error": f"Unable to publish the test ({type(exc).__name__})",
@@ -348,6 +366,10 @@ class Notifier:
 
     async def chapter_imported(self, manga: dict, chapter: dict) -> bool:
         if not self.settings.ntfy_on_chapter_imported:
+            logger.debug(
+                "Notification event=%s dropped: gated off by settings",
+                "chapter_imported",
+            )
             return False
         parts: list[str] = []
         if chapter.get("volume") not in (None, ""):
@@ -376,6 +398,10 @@ class Notifier:
         no channel will ever fill. Sent once per new item, never repeated."""
 
         if not self.settings.ntfy_on_decision_needed:
+            logger.debug(
+                "Notification event=%s dropped: gated off by settings",
+                "decision_needed",
+            )
             return False
         return await self.send(
             f"Tankarr needs a decision — {summary}"[:120],
@@ -388,6 +414,10 @@ class Notifier:
 
     async def job_failed(self, manga_title: str, detail: str) -> bool:
         if not self.settings.ntfy_on_download_failed:
+            logger.debug(
+                "Notification event=%s dropped: gated off by settings",
+                "download_failed",
+            )
             return False
         return await self.send(
             f"Download failed — {manga_title}",

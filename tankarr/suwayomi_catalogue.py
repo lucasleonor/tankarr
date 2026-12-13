@@ -581,9 +581,15 @@ def apply_catalogue_pass(
         columns = parse_columns(schema_csv.read_text(encoding="utf-8"))
         manga_table = named_table(columns, "MANGA")
         if manga_table is None or not MANGA_REQUIRED <= set(columns[manga_table]):
+            logger.warning(
+                "Suwayomi catalogue cleanup refused: table shape not recognized (manga table)"
+            )
             raise CatalogueSchemaError("Suwayomi manga table was not found")
         chapter_table = named_table(columns, "CHAPTER")
         if chapter_table is None:
+            logger.warning(
+                "Suwayomi catalogue cleanup refused: table shape not recognized (chapter table)"
+            )
             raise CatalogueSchemaError("Suwayomi chapter table was not found")
         manga_fields = columns[manga_table]
         cutoff = int(now()) - int(max_age_hours) * 3600
@@ -601,6 +607,9 @@ def apply_catalogue_pass(
             execute(prepare, min(round_timeout, max(1.0, deadline - clock())))
         except CatalogueHeapError:
             # The chapter scan is in this script and no delete has run.
+            logger.warning(
+                "Suwayomi catalogue pass aborted: chapter scan out of memory; nothing deleted"
+            )
             _drop_keep(execute)
             return {
                 "deleted": 0,
@@ -652,6 +661,14 @@ def apply_catalogue_pass(
             compacted = True
         else:
             _drop_keep(execute)
+        logger.info(
+            "Suwayomi catalogue pass: deleted %s of %s manga rows, remaining %s, compacted=%s, aborted=%s",
+            deleted,
+            started,
+            remaining,
+            compacted,
+            aborted,
+        )
         return {
             "deleted": deleted,
             "remaining": remaining,

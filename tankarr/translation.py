@@ -18,6 +18,7 @@ from tankarr.http import async_client
 from tankarr.importer import LibraryImporter
 from tankarr.local_translation import LocalTranslationError, translate_archive
 from tankarr.providers.base import ProviderRequestError
+from tankarr.redaction import redact_secrets
 from tankarr.service import local_page_content_sha256
 from tankarr.translation_policy import (
     eligible_source,
@@ -433,12 +434,22 @@ class TranslationManager:
                 )
             self._update_attempt(job, message=str(exc))
         except LocalTranslationError as exc:
+            logger.warning(
+                "Translation job %s failed: %s", job["id"], redact_secrets(str(exc))
+            )
             self._update_attempt(job, status="failed", message=str(exc))
         except httpx.HTTPStatusError as exc:
             if (
                 400 <= exc.response.status_code < 500
                 and exc.response.status_code != 429
             ):
+                logger.warning(
+                    "Translation job %s failed permanently: %s rejected the request with HTTP %s: %s",
+                    job["id"],
+                    endpoint,
+                    exc.response.status_code,
+                    exc.response.reason_phrase,
+                )
                 self._update_attempt(
                     job,
                     status="failed",
@@ -593,12 +604,24 @@ class TranslationManager:
             return source_file
         source = self.database.get_chapter(job["source"]["id"])
         if source["id"] in self.database.blocked_releases(job["manga_id"]):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "prepare",
+                "source release is blocked",
+            )
             raise ValueError("Source release is blocked")
         if (
             source["manga_id"] != job["manga_id"]
             or source["language"] != job["source"]["language"]
             or slot_key(source) != job["slot_key"]
         ):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "prepare",
+                "source identity changed",
+            )
             raise ValueError("Source identity changed")
         self._update_attempt(
             job,
@@ -636,6 +659,12 @@ class TranslationManager:
         if await self._current_async(job) is None:
             return None
         if len(checked) != len(pages):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "prepare",
+                "source page count changed",
+            )
             raise ValueError("Source page count changed")
         await asyncio.to_thread(
             package_cbz_validated, source_file, checked, manga, source
@@ -909,10 +938,22 @@ class TranslationManager:
         )
         source_info = await asyncio.to_thread(validate_cbz, source)
         if len(pages) != source_info["page_count"]:
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "publish",
+                "translated archive lost or added pages",
+            )
             raise ValueError("Translated archive lost or added pages")
         with zipfile.ZipFile(output) as archive:
             info = archive.getinfo("translation.json")
             if info.file_size > 64 * 1024:
+                logger.warning(
+                    "Translation job %s refused at %s: %s",
+                    job["id"],
+                    "publish",
+                    "translation receipt too large",
+                )
                 raise ValueError("Translation receipt too large")
             receipt = json.loads(archive.read(info))
         if worker_request and (
@@ -920,6 +961,12 @@ class TranslationManager:
             or receipt.get("vision_model")
             != worker_request.get("vision", {}).get("model")
         ):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "publish",
+                "translation receipt does not match the selected models",
+            )
             raise ValueError("Translation receipt does not match the selected models")
         reader_check = receipt.get("source_language_reader")
         if reader_check is not None and (
@@ -931,6 +978,12 @@ class TranslationManager:
                 for region in reader_check["regions"]
             )
         ):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "publish",
+                "translation source regions still require review",
+            )
             raise ValueError("Translation source regions still require review")
         if (
             receipt.get("source_sha256") != source_info["sha256"]
@@ -944,6 +997,12 @@ class TranslationManager:
             or receipt.get("detected_target_language")
             != job["target_language"].split("-")[0]
         ):
+            logger.warning(
+                "Translation job %s refused at %s: %s",
+                job["id"],
+                "publish",
+                "translation receipt does not match this job",
+            )
             raise ValueError("Translation receipt does not match this job")
         vision_model = str(receipt.get("vision_model") or "")[:200]
         vision_note = f"; vision model {vision_model}" if vision_model else ""

@@ -14,11 +14,14 @@ to retire a chapter file: that stays with books Tankarr assembled or downloaded.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from tankarr.chapter_map import canonical_label
 from tankarr.series_unit import is_volume_release
+
+logger = logging.getLogger(__name__)
 
 MAX_CHAPTERS = 10_000
 MAX_SOURCE = 1024
@@ -90,20 +93,55 @@ def verification_problem(
 
     proof = book_verification(release.get("verified_book"))
     if proof is None:
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "no valid proof is stored for this book",
+        )
         return "no valid proof is stored for this book"
     if not release.get("downloaded"):
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "the book file is gone",
+        )
         return "the book file is gone"
     if not is_volume_release(release) or release.get("provider") == "assembled":
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "only an imported whole book can be verified",
+        )
         return "only an imported whole book can be verified"
     if proof["release_id"] != str(release.get("id")):
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "the proof belongs to another release",
+        )
         return "the proof belongs to another release"
     volume = canonical_label(release.get("volume"))
     if proof["volume"] != volume:
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "the book's volume changed since it was verified",
+        )
         return "the book's volume changed since it was verified"
     digest = release.get("local_import_sha256")
     if not isinstance(digest, str) or proof["content_sha256"] != digest:
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            "the book's content changed since it was verified",
+        )
         return "the book's content changed since it was verified"
     if mapped is not None and mapped.get(volume or "", set()) != set(proof["chapters"]):
+        logger.debug(
+            "Stored book proof no longer applies to release %s: %s",
+            release.get("id"),
+            f"the chapter map no longer lists exactly these chapters for volume {volume}",
+        )
         return f"the chapter map no longer lists exactly these chapters for volume {volume}"
     return None
 

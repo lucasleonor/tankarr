@@ -25,6 +25,7 @@ from tankarr.config import (
 from tankarr.database import Database
 from tankarr.download_sources import normalize_provider_priority
 from tankarr.languages import normalize_language_code, normalize_language_list
+from tankarr.redaction import redact_secrets
 from tankarr.source_ranking import normalize_source_list
 
 logger = logging.getLogger(__name__)
@@ -386,6 +387,7 @@ def apply_setting_overrides(settings: Settings, database: Database) -> None:
             setattr(settings, name, coerce_setting(name, raw))
         except ValueError:
             # A stale invalid override must not prevent startup.
+            logger.warning("Discarded invalid stored setting override: %s", name)
             database.delete_setting(name)
 
 
@@ -597,6 +599,7 @@ def _update_settings_locked(
     if metadata_secrets_changed:
         secret_path = settings.metadata_secrets_path
         if secret_path.is_symlink():
+            logger.error("Refusing symlinked settings file: %s", secret_path)
             raise OSError("Managed settings secrets must not be a symlink")
         old_contents = secret_path.read_bytes() if secret_path.exists() else None
         token = uuid.uuid4().hex
@@ -621,7 +624,12 @@ def _update_settings_locked(
             if metadata_secrets_changed
             else None,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Settings transaction failed, rolled back: %s: %s",
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
         if metadata_secrets_changed:
             recover_settings_update(settings, database)
         raise
@@ -676,6 +684,10 @@ def recover_settings_update(
         if not journal.exists():
             return
         if journal.is_symlink() or settings.metadata_secrets_path.is_symlink():
+            logger.error(
+                "Refusing symlinked settings file: %s",
+                journal if journal.is_symlink() else settings.metadata_secrets_path,
+            )
             raise OSError("Refusing symlinked settings transaction files")
         try:
             state = json.loads(journal.read_bytes())
@@ -707,6 +719,10 @@ def recover_settings_update(
                     settings.metadata_secrets_path,
                     base64.b64decode(previous, validate=True),
                 )
+                logger.warning(
+                    "Rolled back interrupted settings update "
+                    "(journal token mismatch); restored previous secrets file"
+                )
         journal.unlink()
         _sync_directory(journal.parent)
 
@@ -731,6 +747,7 @@ def preview_settings(
     try:
         return Settings.model_validate(values)
     except ValueError as exc:
+        logger.debug("Settings preview rejected: %s", redact_secrets(str(exc)))
         raise ValueError(str(exc)) from exc
 
 

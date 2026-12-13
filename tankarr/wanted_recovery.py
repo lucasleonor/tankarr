@@ -447,6 +447,14 @@ def _slot_verdict(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         }
         for item in attempts
     ]
+    slot = next(
+        (str(item.get("slot_key")) for item in attempts if item.get("slot_key")),
+        "unknown",
+    )
+    series = next(
+        (str(item.get("manga_id")) for item in attempts if item.get("manga_id")),
+        "unknown",
+    )
     if any(outcome in SETTLED for outcome in outcomes.values()):
         return {
             "verdict": RECOVERING,
@@ -454,12 +462,26 @@ def _slot_verdict(attempts: list[dict[str, Any]]) -> dict[str, Any]:
             "channels": channels,
         }
     if AMBIGUOUS in outcomes.values():
+        logger.info(
+            "Wanted slot %s of series %s: verdict=%s (%s)",
+            slot,
+            series,
+            NEEDS_REVIEW,
+            "the indexers offer something that needs confirming",
+        )
         return {
             "verdict": NEEDS_REVIEW,
             "summary": "the indexers offer something that needs confirming",
             "channels": channels,
         }
     if BLOCKED in outcomes.values():
+        logger.info(
+            "Wanted slot %s of series %s: verdict=%s (%s)",
+            slot,
+            series,
+            NEEDS_REVIEW,
+            "every release for this chapter is blocked",
+        )
         return {
             "verdict": NEEDS_REVIEW,
             "summary": "every release for this chapter is blocked",
@@ -491,6 +513,13 @@ def _slot_verdict(attempts: list[dict[str, Any]]) -> dict[str, Any]:
             for channel in (CHANNEL_INDEXER_CHAPTER, CHANNEL_INDEXER_BOOK)
         )
     ):
+        logger.info(
+            "Wanted slot %s of series %s: verdict=%s (%s)",
+            slot,
+            series,
+            EXHAUSTED,
+            "no source and no indexer carries this release",
+        )
         return {
             "verdict": EXHAUSTED,
             "summary": "no source and no indexer carries this release",

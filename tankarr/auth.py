@@ -26,6 +26,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tankarr.config import Settings
+from tankarr.redaction import redact_secrets
 from tankarr.url_base import route_path
 
 logger = logging.getLogger(__name__)
@@ -503,7 +504,11 @@ class AuthenticationManager:
                 )
             finally:
                 connection.close()
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning(
+                "Session store unreadable; rejecting token: %s",
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
             return False
 
     def api_key(self) -> str:
@@ -523,6 +528,9 @@ class AuthenticationManager:
                     if not _API_KEY_PATTERN.match(key):
                         key = secrets.token_hex(_API_KEY_BYTES)
                         _write_secret(self.api_key_path, f"{key}\n".encode("ascii"))
+                        logger.info(
+                            "API key created and stored at %s", self.api_key_path
+                        )
                     self._api_key = key
         return self._api_key
 
@@ -668,6 +676,10 @@ class AuthenticationMiddleware:
             if self.manager.configured and not self.manager.request_authenticated(
                 scope
             ):
+                logger.warning(
+                    "WebSocket connection refused (unauthenticated) from %s",
+                    client_address(scope),
+                )
                 await send({"type": "websocket.close", "code": 1008})
                 return
             await self.app(scope, receive, send)
@@ -680,6 +692,11 @@ class AuthenticationMiddleware:
                 or not length.isdigit()
                 or int(length) > _MAX_LOGIN_BODY_BYTES
             ):
+                logger.warning(
+                    "Login request refused from %s: body missing or larger than %s bytes",
+                    client_address(scope),
+                    _MAX_LOGIN_BODY_BYTES,
+                )
                 await JSONResponse(
                     {"detail": "Login request body is missing or too large"},
                     status_code=413,
@@ -707,6 +724,12 @@ class AuthenticationMiddleware:
         if authorization or presented_key:
             wait = self.manager.throttle.retry_after(client)
             if wait > 0:
+                logger.warning(
+                    "Request throttled from %s: retry_after=%ss path=%s",
+                    client,
+                    wait,
+                    redact_secrets(path),
+                )
                 await too_many_attempts(wait)(scope, receive, send)
                 return
 
@@ -732,6 +755,12 @@ class AuthenticationMiddleware:
             {"detail": "Authentication required"},
             status_code=401,
             headers=headers,
+        )
+        logger.debug(
+            "Unauthenticated request refused: %s %s from %s -> 401",
+            scope.get("method"),
+            redact_secrets(path),
+            client,
         )
         await response(scope, receive, send)
 
@@ -778,6 +807,15 @@ class CrossOriginProtectionMiddleware:
             and scope.get("method") not in SAFE_METHODS
             and not _same_origin_request(Headers(scope=scope))
         ):
+            headers = Headers(scope=scope)
+            logger.warning(
+                "Cross-origin request refused: %s %s from %s (sec-fetch-site=%s origin=%s)",
+                scope.get("method"),
+                redact_secrets(route_path(scope)),
+                client_address(scope),
+                headers.get("sec-fetch-site"),
+                redact_secrets(headers.get("origin") or ""),
+            )
             await JSONResponse(
                 {"detail": "Cross-origin request refused"},
                 status_code=403,
@@ -849,6 +887,12 @@ class RestoreSafetyMiddleware:
                 path.startswith("/api/system/backups/") and path.endswith("/verify")
             )
         ):
+            logger.warning(
+                "Request refused in restored safe mode: %s %s from %s",
+                scope.get("method"),
+                redact_secrets(path),
+                client_address(scope),
+            )
             await JSONResponse(
                 {
                     "detail": "Restored safe mode: inspect storage and configuration, then restart with TANKARR_RESTORED_SAFE_MODE=false to enable changes"

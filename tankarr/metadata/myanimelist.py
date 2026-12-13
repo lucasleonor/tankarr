@@ -9,12 +9,15 @@ one fewer catalogue when it decides whether a number is corroborated.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from tankarr import USER_AGENT
 from tankarr.config import Settings
 from tankarr.metadata.base import MetadataSource, clean_text
 from tankarr.providers.base import ProviderHTTP
+
+logger = logging.getLogger(__name__)
 
 API_URL = "https://api.jikan.moe/v4/manga"
 
@@ -151,6 +154,7 @@ class MyAnimeListMetadataSource(MetadataSource):
                 if isinstance(payload, dict)
                 else ""
             )
+            logger.warning("%s returned no manga resource for %s", self.label, token)
             raise RuntimeError(f"MyAnimeList: {message or 'no manga resource'}")
         return normalize_mal_manga(payload)
 

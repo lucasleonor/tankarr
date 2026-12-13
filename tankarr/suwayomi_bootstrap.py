@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -19,6 +20,8 @@ from urllib.request import (
 )
 
 from tankarr import USER_AGENT
+
+logger = logging.getLogger(__name__)
 
 # Tankarr ships no extension repository and no list of extensions: the
 # operator configures a Mihon/Tachiyomi-compatible repository
@@ -272,10 +275,13 @@ def bootstrap(
     for name in requested:
         extension = extensions[name]
         if extension_store and extension.get("storeIndexUrl") != extension_store:
+            logger.warning("Bootstrap refused extension %s: untrusted store", name)
             raise BootstrapError(f"Extension {name} came from an untrusted store")
         if extension.get("contentWarning") == "NSFW":
+            logger.warning("Bootstrap refused extension %s: NSFW", name)
             raise BootstrapError(f"Refusing NSFW bootstrap extension: {name}")
         if extension.get("isObsolete"):
+            logger.warning("Bootstrap refused extension %s: obsolete", name)
             raise BootstrapError(f"Refusing obsolete bootstrap extension: {name}")
 
     client.execute(
@@ -304,6 +310,11 @@ def bootstrap(
         if attempt + 1 < attempts:
             sleep(2)
 
+    logger.warning(
+        "Suwayomi extensions installed but did not expose %s sources after %s attempts",
+        language,
+        attempts,
+    )
     raise BootstrapError(
         "Installed extensions did not expose every requested language source"
     )

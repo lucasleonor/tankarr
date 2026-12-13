@@ -1,7 +1,11 @@
 """Opt-in replacement by a strictly preferred configured source."""
 
+import logging
+
 from tankarr.chapter_mapping import canonical_number
 from tankarr.source_numbering import is_not_yet_released, is_stub
+
+logger = logging.getLogger(__name__)
 
 MAX_UPGRADES_PER_SERIES = 20
 
@@ -54,4 +58,10 @@ def preferred_source_upgrades(chapters, ranking, hosts=frozenset()):
             ranking.upgrade_key(r, hosts) for r in owned
         ):
             result.append(candidate)
+            logger.info(
+                "Queued source upgrade for %s: release %s replaces %s",
+                candidate.get("manga_id"),
+                candidate.get("id"),
+                ",".join(str(r.get("id")) for r in owned),
+            )
     return result[:MAX_UPGRADES_PER_SERIES]

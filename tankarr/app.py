@@ -414,6 +414,7 @@ def require_volume_number(volume: str) -> str:
 
     text = str(volume or "").strip()
     if len(text) > 16 or not _ascii_decimal(text):
+        logger.debug("Volume parameter rejected 400: %s", redact_secrets(text[:64]))
         raise HTTPException(
             status_code=400,
             detail="Volume must be a number of at most 16 characters",
@@ -446,6 +447,7 @@ async def read_artwork_upload(request: Request) -> bytes:
     if content_type and not (
         content_type.startswith("image/") or content_type == "application/octet-stream"
     ):
+        logger.debug("Artwork upload rejected 415: content-type %s", content_type)
         raise HTTPException(
             status_code=415,
             detail="Upload a JPEG, PNG, WebP, GIF, or AVIF image",
@@ -454,6 +456,11 @@ async def read_artwork_upload(request: Request) -> bytes:
     if content_length:
         try:
             if int(content_length) > MAX_ARTWORK_BYTES:
+                logger.debug(
+                    "Artwork upload rejected 413: content-length %s exceeds %s bytes",
+                    content_length,
+                    MAX_ARTWORK_BYTES,
+                )
                 raise HTTPException(
                     status_code=413,
                     detail="Cover image exceeds the 20 MiB safety limit",
@@ -463,6 +470,10 @@ async def read_artwork_upload(request: Request) -> bytes:
     content = bytearray()
     async for chunk in request.stream():
         if len(content) + len(chunk) > MAX_ARTWORK_BYTES:
+            logger.debug(
+                "Artwork upload rejected 413: body exceeded %s bytes",
+                MAX_ARTWORK_BYTES,
+            )
             raise HTTPException(
                 status_code=413,
                 detail="Cover image exceeds the 20 MiB safety limit",
@@ -473,6 +484,19 @@ async def read_artwork_upload(request: Request) -> bytes:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    logger.info(
+        "Tankarr %s starting: host=%s port=%s data_dir=%s log_level=%s "
+        "auth_method=%s auth_required=%s restored_safe_mode=%s suwayomi_mode=%s",
+        __version__,
+        settings.host,
+        settings.port,
+        settings.data_dir,
+        settings.log_level,
+        settings.auth_method,
+        settings.auth_required,
+        settings.restored_safe_mode,
+        settings.suwayomi_mode,
+    )
     settings.ensure_directories()
     # Two workers for the default executor. A larger pool keeps a glibc
     # arena per thread after the first library render, which is idle RAM on
@@ -868,6 +892,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result["challenged_sources"] = challenged_sources()
         except Exception as exc:  # noqa: BLE001 - maintenance is best effort
             result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            logger.warning(
+                "Managed Suwayomi maintenance failed: %s",
+                redact_secrets(result["error"]),
+            )
+        server = result.get("server") if isinstance(result.get("server"), dict) else {}
+        logger.info(
+            "Suwayomi maintenance: update_available=%s applied=%s held=%s "
+            "deferred=%s extensions=%s",
+            bool(server.get("update_available")),
+            "updated_to" in server,
+            "held" in server,
+            "deferred" in server,
+            result.get("extensions_updated"),
+        )
         suwayomi_maintenance["last_run_at"] = datetime.now(UTC).isoformat(
             timespec="seconds"
         )
@@ -909,20 +947,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def _compact_managed_suwayomi_catalogue() -> dict[str, Any]:
         if not settings.suwayomi_catalogue_compact or not settings.suwayomi_managed:
+            logger.debug("Suwayomi catalogue compact skipped: disabled")
             return {"skipped": "disabled"}
         path = suwayomi_runtime.database_path
         if not path.is_file():
+            logger.debug("Suwayomi catalogue compact skipped: no database")
             return {"skipped": "no database"}
         size = path.stat().st_size
         stored = database.get_setting(COMPACT_SETTING)
         previous = int(stored) if stored and stored.isdigit() else None
         if not compact_due(size, previous):
+            logger.debug("Suwayomi catalogue compact skipped: not due")
             return {"skipped": "not due", "bytes": size}
         busy = suwayomi_work_busy()
         if busy:
+            logger.debug("Suwayomi catalogue compact deferred: %s", busy)
             return {"deferred": busy, "bytes": size}
         installed = suwayomi_runtime.installed()
         if not installed:
+            logger.debug("Suwayomi catalogue compact skipped: not installed")
             return {"skipped": "not installed"}
         _pass_budget, _round_timeout, compact_timeout = catalogue_limits(size)
 
@@ -963,6 +1006,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         ):
             # Leave the stored timestamp alone: this was not a new pass.
+            logger.debug("Suwayomi catalogue cleanup skipped: recent")
             return {"skipped": "recent"}
         if not settings.suwayomi_catalogue_cleanup_enabled:
             result: dict[str, Any] = {"skipped": "disabled"}
@@ -1018,6 +1062,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     except Exception as exc:  # noqa: BLE001 - leave the server running
                         logger.warning("Suwayomi catalogue cleanup failed: %s", exc)
                         result = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+        if result.get("skipped") or result.get("deferred"):
+            logger.debug(
+                "Suwayomi catalogue cleanup %s: %s",
+                "deferred" if result.get("deferred") else "skipped",
+                result.get("deferred") or result.get("skipped"),
+            )
         suwayomi_maintenance["catalogue"] = {
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "result": result,
@@ -1215,8 +1265,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             async with suwayomi_runtime.retain(automatic=True):
                 await _refresh_installed_sources_now(now)
-        except Exception:  # noqa: BLE001 - keep the previous snapshot
-            pass
+        except Exception as exc:  # noqa: BLE001 - keep the previous snapshot
+            logger.warning(
+                "Installed-source refresh failed, keeping previous snapshot: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
         return installed_sources_cache["sources"]
 
     async def _refresh_installed_sources_now(now: float) -> None:
@@ -1254,8 +1308,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for source in installed_sources_cache["sources"]
                 if source.get("obsolete") and source.get("id")
             )
-        except Exception:  # noqa: BLE001 - keep the previous snapshot
-            pass
+        except Exception as exc:  # noqa: BLE001 - keep the previous snapshot
+            logger.warning(
+                "Installed-source refresh failed, keeping previous snapshot: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
 
     async def ensure_official_extensions(manga_id: str) -> list[str]:
         """Install the free official platforms' extensions for a work."""
@@ -2023,8 +2081,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             language = normalize_language_code(raw or settings.default_language)
         except ValueError as exc:
+            logger.debug("Search language rejected 400: %s", redact_secrets(str(exc)))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if language not in settings.search_language_set:
+            logger.debug(
+                "Search language rejected 400: %s is not an enabled library language",
+                language,
+            )
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -2086,36 +2149,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         while True:
             await asyncio.sleep(60)
             try:
-                await service.retry_pending_komga_reconciliation()
-            except Exception:  # noqa: BLE001 - the durable outbox remains retryable
-                pass
-            if service.komga_periodic_refresh_due():
-                await service.refresh_komga_library(reason="periodic")
-            elif monotonic() >= next_alignment_at:
-                alignment = await service.reconcile_komga_library()
-                if alignment.get("ready") or not alignment.get("configured", True):
-                    alignment_failures = 0
-                    next_alignment_at = monotonic() + ALIGNMENT_INTERVAL_SECONDS
-                else:
-                    # A failed alignment means Komga is still analyzing or
-                    # unreachable. Retrying every minute only re-queues its
-                    # work; back off exponentially (2 min → 30 min).
-                    alignment_failures += 1
-                    next_alignment_at = monotonic() + min(
-                        60.0 * 2**alignment_failures, 1800.0
+                try:
+                    await service.retry_pending_komga_reconciliation()
+                except Exception as exc:  # noqa: BLE001 - the durable outbox remains retryable
+                    logger.debug(
+                        "Komga outbox retry failed: %s", redact_secrets(str(exc))
                     )
-                if (
-                    alignment.get("ready")
-                    and metadata.komga is not None
-                    and metadata.komga_sync_pending()
-                ):
-                    try:
-                        alignment["metadata_sync"] = await metadata.sync_all_to_komga()
-                    except Exception as exc:  # noqa: BLE001 - retry next run
-                        alignment["metadata_sync_error"] = (
-                            f"{type(exc).__name__}: {exc}"[:1000]
+                if service.komga_periodic_refresh_due():
+                    await service.refresh_komga_library(reason="periodic")
+                elif monotonic() >= next_alignment_at:
+                    alignment = await service.reconcile_komga_library()
+                    if alignment.get("ready") or not alignment.get("configured", True):
+                        alignment_failures = 0
+                        next_alignment_at = monotonic() + ALIGNMENT_INTERVAL_SECONDS
+                    else:
+                        # A failed alignment means Komga is still analyzing or
+                        # unreachable. Retrying every minute only re-queues its
+                        # work; back off exponentially (2 min → 30 min).
+                        alignment_failures += 1
+                        backoff = min(60.0 * 2**alignment_failures, 1800.0)
+                        next_alignment_at = monotonic() + backoff
+                        logger.warning(
+                            "Komga alignment not ready (%s); backing off %ss",
+                            redact_secrets(str(alignment.get("error") or "not ready")),
+                            int(backoff),
                         )
-                    service.last_komga_library_alignment = alignment
+                    if (
+                        alignment.get("ready")
+                        and metadata.komga is not None
+                        and metadata.komga_sync_pending()
+                    ):
+                        try:
+                            alignment[
+                                "metadata_sync"
+                            ] = await metadata.sync_all_to_komga()
+                        except Exception as exc:  # noqa: BLE001 - retry next run
+                            alignment["metadata_sync_error"] = (
+                                f"{type(exc).__name__}: {exc}"[:1000]
+                            )
+                            logger.warning(
+                                "Komga metadata sync failed: %s",
+                                redact_secrets(alignment["metadata_sync_error"]),
+                            )
+                        service.last_komga_library_alignment = alignment
+            except Exception as exc:  # noqa: BLE001 - never die in silence
+                logger.error(
+                    "Library maintenance loop iteration failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
+                raise
 
     async def author_maintenance_loop() -> None:
         """Refresh one persisted MangaBaka staff page at a time."""
@@ -2155,6 +2238,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
 
         while True:
+            recovery_blocked = True
+            organization_blocked = True
+            blocked_warnings: list[str] = []
             try:
                 try:
                     recovery = await service.recover_file_quarantines()
@@ -2168,6 +2254,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "initializing": True,
                     }
                     service.last_deletion_recovery = recovery
+                    logger.warning(
+                        "Startup deletion recovery failed, recovery_blocked set: %s: %s",
+                        type(exc).__name__,
+                        redact_secrets(str(exc)),
+                    )
+                recovery_blocked = bool(recovery["recovery_blocked"])
+                blocked_warnings = list(recovery.get("warnings") or [])
                 if not recovery["recovery_blocked"]:
                     # Repair release units before deriving destinations.  A
                     # historical chapter classified as a book can otherwise
@@ -2191,6 +2284,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             organization = await service.organize_library(
                                 reconcile_reader=reader_gates_startup
                             )
+                    organization_blocked = bool(organization["organization_blocked"])
+                    blocked_warnings = blocked_warnings + list(
+                        organization.get("warnings") or []
+                    )
                     if not organization["organization_blocked"]:
                         alignment = service.last_komga_library_alignment
                         if reader_gates_startup:
@@ -2222,7 +2319,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             await monitor.start()
                             await metadata.start()
                             await torrents.start()
-                            await importer.resume_pending()
+                            resumed_import = await importer.resume_pending()
                             try:
                                 await run_api_blocking(authors.sync_library)
                             except Exception:  # noqa: BLE001 - maintenance retries it
@@ -2237,9 +2334,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     "Unable to prebuild the Library response",
                                     exc_info=True,
                                 )
+                            logger.info(
+                                "Startup initialization complete: worker (queued=%s), "
+                                "monitor, metadata, torrents, translations started; "
+                                "resumed pending import=%s",
+                                worker.status().get("queued_in_memory"),
+                                resumed_import,
+                            )
                             return
             except Exception:  # noqa: BLE001 - never let startup die in silence
                 logger.exception("Startup initialization failed; retrying in 30s")
+            else:
+                if recovery_blocked or organization_blocked:
+                    logger.warning(
+                        "Startup blocked: recovery_blocked=%s organization_blocked=%s; "
+                        "retrying in 30s (warnings=%s)",
+                        recovery_blocked,
+                        organization_blocked,
+                        blocked_warnings,
+                    )
             await asyncio.sleep(30)
 
     @asynccontextmanager
@@ -2270,6 +2383,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         lifecycle_tasks: list[asyncio.Task] = []
         if settings.restored_safe_mode:
+            logger.warning(
+                "Restored safe mode active: no background automation is running; "
+                "verify storage and configuration before disabling "
+                "TANKARR_RESTORED_SAFE_MODE"
+            )
             service.last_deletion_recovery["warnings"] = [
                 "Restored safe mode: no background automation is running. Verify storage and configuration before restarting with TANKARR_RESTORED_SAFE_MODE=false."
             ]
@@ -2317,8 +2435,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             # Small libraries retain their zero-race startup path.
             await asyncio.wait({initialization_task}, timeout=0.25)
+        logger.info(
+            "Lifespan startup: launching %d background tasks (restored_safe_mode=%s)",
+            len(lifecycle_tasks),
+            settings.restored_safe_mode,
+        )
         yield
         lifecycle_tasks.extend(discovery_tasks)
+        logger.info(
+            "Shutting down: cancelling %d background tasks, stopping "
+            "worker/monitor/translations/torrents/metadata/importer",
+            len(lifecycle_tasks),
+        )
         for task in lifecycle_tasks:
             task.cancel()
         for task in lifecycle_tasks:
@@ -2363,6 +2491,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(AdoptedFileProtected)
     async def adopted_file_protected(_request: Request, exc: AdoptedFileProtected):
         # A managed-file operation reached a book in a read-only library.
+        logger.warning(
+            "Managed-file operation refused on protected book: %s",
+            redact_secrets(str(exc)),
+        )
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     if settings.url_base:
@@ -2405,6 +2537,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/auth/login")
     async def login(request: Request, credentials: LoginRequest):
         if authentication.method != "forms":
+            logger.warning(
+                "Login refused: forms authentication not enabled (auth_method=%s) from %s",
+                authentication.method,
+                client_address(request.scope),
+            )
             raise HTTPException(
                 status_code=409,
                 detail="Forms authentication is not enabled",
@@ -2420,6 +2557,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Local login is disabled")
         wait = authentication.throttle.retry_after(client)
         if wait > 0:
+            logger.warning(
+                "Sign-in throttled (429) for client %s; retry_after=%ss",
+                client,
+                max(1, int(wait + 0.999)),
+            )
             return too_many_attempts(wait)
         if not authentication.credentials_valid(
             credentials.username, credentials.password
@@ -2460,8 +2602,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/auth/logout")
     async def logout(request: Request):
+        username = authentication.status(request.scope).get("username")
         await run_api_blocking(
             authentication.revoke_session, request.cookies.get(SESSION_COOKIE)
+        )
+        logger.info(
+            "User %r signed out from %s",
+            (username or "")[:64],
+            client_address(request.scope),
         )
         response = JSONResponse(
             {"authenticated": False}, headers={"Cache-Control": "no-store"}
@@ -2540,6 +2688,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             await system_ready()
         except HTTPException:
+            logger.debug("Readiness probe answered 503 not_ready")
             return JSONResponse({"status": "not_ready"}, status_code=503)
         return {"status": "ready"}
 
@@ -2547,13 +2696,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def system_ready():
         library = await run_api_blocking(service.library_status)
         if not library["available"]:
+            logger.debug("Not ready: library unavailable: %s", library["reason"])
             raise HTTPException(status_code=503, detail=library["reason"])
         recovery = service.last_deletion_recovery
         if recovery is None:
+            logger.debug("Not ready: deletion recovery has not completed")
             raise HTTPException(
                 status_code=503, detail="Deletion recovery has not completed"
             )
         if recovery is not None and recovery.get("recovery_blocked"):
+            logger.debug(
+                "Not ready: deletion recovery blocked (warnings=%s)",
+                recovery["warnings"],
+            )
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2563,10 +2718,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         organization = service.last_library_organization
         if organization is None:
+            logger.debug("Not ready: library organization has not completed")
             raise HTTPException(
                 status_code=503, detail="Library organization has not completed"
             )
         if organization.get("organization_blocked"):
+            logger.debug(
+                "Not ready: organization blocked (warnings=%s)",
+                organization["warnings"],
+            )
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2578,6 +2738,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if getattr(service.komga, "gates_readiness", True) and (
             alignment is None or not alignment.get("ready")
         ):
+            logger.debug("Not ready: Komga alignment incomplete")
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2586,11 +2747,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             )
         if worker.task is None or worker.task.done():
+            logger.debug("Not ready: worker not started")
             raise HTTPException(
                 status_code=503,
                 detail="Download worker has not completed safe startup",
             )
         if not wanted_cache["startup_ready"]:
+            logger.debug("Not ready: wanted cache not warm")
             raise HTTPException(
                 status_code=503,
                 detail="Wanted cache has not completed startup warming",
@@ -2618,6 +2781,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             record = await catalogue_source().get_series(external_id)
         except Exception as exc:  # noqa: BLE001 - upstream failure is the answer
+            logger.warning(
+                "MangaBaka catalogue lookup failed for id %s: %s",
+                external_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"MangaBaka lookup failed: {exc}"
             ) from exc
@@ -2636,6 +2804,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         pasted_catalogue_id = parse_catalogue_id(q) if query_mode == "url" else None
         if query_mode == "url" and not pasted_catalogue_id:
+            logger.debug(
+                "Search rejected 400: %s is neither a catalogue URL nor a title",
+                redact_secrets(q[:64]),
+            )
             raise HTTPException(
                 status_code=400,
                 detail="Paste a MangaBaka series URL, or search by title",
@@ -2650,6 +2822,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - surface upstream state
+            logger.warning(
+                "MangaBaka catalogue search failed for q=%s: %s",
+                redact_secrets(q.strip()[:64]),
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"MangaBaka search failed: {exc}"
             ) from exc
@@ -2734,6 +2911,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if page["last_refreshed_at"] is None and (
             not next_refresh_at or next_refresh_at <= datetime.now(UTC).isoformat()
         ):
+            logger.debug(
+                "Author page view scheduled background refresh for author %s", author_id
+            )
             schedule_author_refresh([str(page["id"])])
         return page
 
@@ -2752,6 +2932,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.display_name is None:
             # Restore the catalogue spelling now rather than at the next
             # daily pass.
+            logger.debug(
+                "Author page view scheduled background refresh for author %s",
+                author_id,
+            )
             schedule_author_refresh([str(page["id"])])
         return page
 
@@ -2817,8 +3001,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.model_dump(), language, request.monitor_mode
             )
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Add manga refused: title=%s provider=manual -> %s: %s",
+                redact_secrets(request.title[:64]),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning(
+                "Add manga refused: title=%s provider=manual -> %s: %s",
+                redact_secrets(request.title[:64]),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         result = decorate_manga(manga)
         result["queued"] = 0
@@ -2837,10 +3033,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     series_unit=request.series_unit,
                 )
             except FutureMonitoringUnavailable as exc:
+                logger.warning(
+                    "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                    request.manga_id,
+                    request.provider,
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except RecoveryBlocked as exc:
+                logger.warning(
+                    "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                    request.manga_id,
+                    request.provider,
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except ValueError as exc:
+                logger.warning(
+                    "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                    request.manga_id,
+                    request.provider,
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             manga_id = str(manga["id"])
             catalogue_id = str(record["external_id"])
@@ -2856,6 +3073,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     manga_id, {CATALOGUE_SOURCE: catalogue_id}
                 )
 
+            logger.info(
+                "Scheduled background release-source discovery for manga %s "
+                "(monitor_new=%s, queue_backlog=%s)",
+                manga_id,
+                request.monitor_mode in BACKLOG_MONITOR_MODES,
+                request.search_now and request.monitor_mode in BACKLOG_MONITOR_MODES,
+            )
             schedule_release_source_discovery(
                 manga_id,
                 monitor_new=request.monitor_mode in BACKLOG_MONITOR_MODES,
@@ -2878,6 +3102,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if request.monitor_mode in BACKLOG_MONITOR_MODES:
                 queued = await monitor.queue_missing(request.manga_id)
             if str(manga.get("provider") or "") != "local":
+                logger.info(
+                    "Scheduled background release-source discovery for manga %s "
+                    "(monitor_new=%s, queue_backlog=%s)",
+                    request.manga_id,
+                    request.monitor_mode in BACKLOG_MONITOR_MODES,
+                    request.monitor_mode in BACKLOG_MONITOR_MODES,
+                )
                 schedule_release_source_discovery(
                     request.manga_id,
                     monitor_new=request.monitor_mode in BACKLOG_MONITOR_MODES,
@@ -2887,10 +3118,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             manga["queued"] = queued
             return manga
         except FutureMonitoringUnavailable as exc:
+            logger.warning(
+                "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                request.manga_id,
+                request.provider,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                request.manga_id,
+                request.provider,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Add manga refused: manga_id=%s provider=%s -> %s: %s",
+                request.manga_id,
+                request.provider,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"Unable to add manga: {exc}"
             ) from exc
@@ -2913,8 +3165,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 content, media_type = await selected.get_cover(manga_id, filename)
             except ValueError as exc:
+                logger.debug(
+                    "Cover proxy failed for %s/%s/%s: %s",
+                    provider_name,
+                    manga_id,
+                    filename,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception as exc:
+                logger.debug(
+                    "Cover proxy failed for %s/%s/%s: %s",
+                    provider_name,
+                    manga_id,
+                    filename,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(
                     status_code=502, detail="Unable to load cover"
                 ) from exc
@@ -2967,6 +3233,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 headers={"ETag": etag, "Cache-Control": "private, no-cache"},
             )
         except KeyError as exc:
+            logger.debug("Manga %s not found (404)", manga_id)
             raise HTTPException(status_code=404, detail="Manga not found") from exc
 
     @app.get("/api/manga/{manga_id}/reader-link")
@@ -3133,6 +3400,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         result = service.adopt_catalogue_identities()
         for manga_id in result["adopted"]:
+            logger.info(
+                "Scheduled background release-source discovery for manga %s "
+                "(monitor_new=%s, queue_backlog=%s)",
+                manga_id,
+                False,
+                False,
+            )
             schedule_release_source_discovery(
                 manga_id, monitor_new=False, queue_backlog=False
             )
@@ -3262,8 +3536,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "Delete preview refused for manga %s: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (ActiveDownloadJobsError, UnsafeLibraryPath) as exc:
+            logger.warning(
+                "Delete preview refused for manga %s: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(
@@ -3283,6 +3569,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if background is True or (
                 background is None and confirmation_snapshot is None
             ):
+                logger.info(
+                    "Background manga deletion enqueued: manga_id=%s delete_files=%s",
+                    manga_id,
+                    delete_files,
+                )
                 return await service.enqueue_manga_deletion(
                     manga_id, delete_files=delete_files
                 )
@@ -3294,14 +3585,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "Delete manga refused for %s: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             ActiveDownloadJobsError,
             StaleMangaDeletionError,
             UnsafeLibraryPath,
         ) as exc:
+            logger.warning(
+                "Delete manga refused for %s: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Delete manga refused for %s: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500, detail=f"Unable to delete manga: {exc}"
             ) from exc
@@ -3313,14 +3622,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Chapter not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s: %s: %s",
+                manga_id,
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             ActiveDownloadJobsError,
             AdoptedFileProtected,
             UnsafeLibraryPath,
         ) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s: %s: %s",
+                manga_id,
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s: %s: %s",
+                manga_id,
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500, detail=f"Unable to delete chapter file: {exc}"
             ) from exc
@@ -3333,18 +3663,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         safety scan and one reader reconciliation instead of one per file."""
 
         if not chapter_id:
+            logger.debug(
+                "Bulk chapter-file delete rejected 422: empty chapter_id for manga %s",
+                manga_id,
+            )
             raise HTTPException(status_code=422, detail="chapter_id is required")
         try:
             return await service.delete_chapter_files(manga_id, list(chapter_id))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Series not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s: %s: %s",
+                manga_id,
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             ActiveDownloadJobsError,
             AdoptedFileProtected,
             UnsafeLibraryPath,
         ) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s: %s: %s",
+                manga_id,
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.delete("/api/manga/{manga_id}/volumes/{volume}/files")
@@ -3366,6 +3714,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Volume not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "File deletion refused for manga %s volume=%s: %s: %s",
+                manga_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             ActiveDownloadJobsError,
@@ -3373,8 +3728,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             StaleVolumeDeletionError,
             UnsafeLibraryPath,
         ) as exc:
+            logger.warning(
+                "File deletion refused for manga %s volume=%s: %s: %s",
+                manga_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "File deletion refused for manga %s volume=%s: %s: %s",
+                manga_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500, detail=f"Unable to delete volume files: {exc}"
             ) from exc
@@ -3427,14 +3796,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Series not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s volume=%s: %s: %s",
+                manga_id,
+                expected_chapter_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             ActiveDownloadJobsError,
             StaleVolumeDeletionError,
             UnsafeLibraryPath,
         ) as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s volume=%s: %s: %s",
+                manga_id,
+                expected_chapter_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "File deletion refused for manga %s chapter(s)=%s volume=%s: %s: %s",
+                manga_id,
+                expected_chapter_id,
+                volume,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500, detail=f"Unable to delete duplicate files: {exc}"
             ) from exc
@@ -3443,6 +3836,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def update_manga(manga_id: str, request: UpdateMangaRequest):
         updates = request.model_dump(exclude_none=True)
         if "assemble_books_automatically" in updates:
+            logger.warning(
+                "PATCH manga %s rejected 422: assemble_books_automatically is a global setting",
+                manga_id,
+            )
             raise HTTPException(
                 422, "Automatic assembly is a global setting; use Settings"
             )
@@ -3544,6 +3941,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except ValueError as exc:
+            logger.warning(
+                "PATCH manga %s refused 409: %s: %s",
+                manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3558,10 +3961,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = await service.rename_manga(manga_id, request.title)
             if result.get("updated") and metadata.komga is not None:
                 result["komga"] = await metadata.sync_to_komga(manga_id, force=True)
+            logger.info(
+                "Renamed manga %s to %s (updated=%s)",
+                manga_id,
+                redact_secrets(str(request.title)[:64]),
+                result.get("updated"),
+            )
             return result
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except (LibraryUnavailable, RecoveryBlocked) as exc:
+            logger.warning(
+                "Rename manga %s to %s refused: %s: %s",
+                manga_id,
+                redact_secrets(str(request.title)[:64]),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (
             FileExistsError,
@@ -3569,8 +3985,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             UnsafeLibraryPath,
             ValueError,
         ) as exc:
+            logger.warning(
+                "Rename manga %s to %s refused: %s: %s",
+                manga_id,
+                redact_secrets(str(request.title)[:64]),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Rename manga %s to %s refused: %s: %s",
+                manga_id,
+                redact_secrets(str(request.title)[:64]),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500,
                 detail=f"Unable to rename manga: {type(exc).__name__}: {exc}",
@@ -3587,8 +4017,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             database.reset_wanted_search_state(manga_id)
             database.forget_indexer_answers(manga_id)
-        except Exception:  # noqa: BLE001 - cadence is an optimisation
-            pass
+        except Exception as exc:  # noqa: BLE001 - cadence is an optimisation
+            logger.debug(
+                "reset_wanted_search_state/forget_indexer_answers failed for %s (continuing): %s",
+                manga_id,
+                redact_secrets(str(exc)),
+            )
 
         try:
             service.assert_mutations_allowed()
@@ -3670,6 +4104,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if request.provider in {"local", str(manga.get("provider") or "")}:
+            logger.warning(
+                "Release-source mapping refused for manga %s provider=%s id=%s: %s",
+                manga_id,
+                request.provider,
+                request.provider_manga_id,
+                "This provider already anchors the series",
+            )
             raise HTTPException(
                 status_code=409,
                 detail="This provider already anchors the series",
@@ -3683,6 +4124,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         preferred = str(manga["preferred_language"])
         translation_on = bool(settings.translation_enabled)
         if not translation_on and not adapter.supports_language(preferred):
+            logger.warning(
+                "Release-source mapping refused for manga %s provider=%s id=%s: %s",
+                manga_id,
+                request.provider,
+                request.provider_manga_id,
+                "Source does not support the series language",
+            )
             raise HTTPException(409, "Source does not support the series language")
         try:
             detail = await adapter.get_manga(request.provider_manga_id)
@@ -3699,9 +4147,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not adapter.supports_language(language):
                 raise HTTPException(409, "Source does not support the series language")
             chapters = await adapter.list_chapters(request.provider_manga_id, language)
-        except HTTPException:
+        except HTTPException as exc:
+            logger.warning(
+                "Release-source mapping refused for manga %s provider=%s id=%s: %s",
+                manga_id,
+                request.provider,
+                request.provider_manga_id,
+                redact_secrets(str(getattr(exc, "detail", exc))),
+            )
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced as one gateway error
+            logger.warning(
+                "Source series inspection failed for manga %s provider=%s id=%s: %s",
+                manga_id,
+                request.provider,
+                request.provider_manga_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502,
                 detail=redact_secrets(f"Unable to inspect the source series: {exc}"),
@@ -3720,6 +4182,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 verified_by="manual",
             )
         except ReleaseSourceOwned as exc:
+            logger.warning(
+                "Release-source mapping refused for manga %s provider=%s id=%s: %s",
+                manga_id,
+                request.provider,
+                request.provider_manga_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(409, redact_secrets(str(exc))) from exc
         # Only a successfully verified manual mapping replaces a refusal.
         database.clear_release_source_rejection(
@@ -3798,9 +4267,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             batch, _ = await adapter.search_with_diagnostics(
                                 q.strip(), search_language, limit=20
                             )
-                        except Exception:  # noqa: BLE001 - one language must not hide the others
+                        except Exception as exc:  # noqa: BLE001 - one language must not hide the others
                             if search_language == preferred:
                                 raise
+                            logger.debug(
+                                "Candidate search skipped language %s on provider %s: %s",
+                                search_language,
+                                name,
+                                redact_secrets(str(exc)),
+                            )
                             continue
                         found.extend(batch)
                 for item in found:
@@ -3829,14 +4304,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "language": candidate_language,
                         }
                     )
-            except TimeoutError:
+            except TimeoutError as exc:
+                logger.debug(
+                    "Provider %s candidate search failed or timed out: %s",
+                    name,
+                    redact_secrets(str(exc)),
+                )
                 errors.append(
                     {
                         "provider": name,
                         "error": "Source search timed out. Try again later.",
                     }
                 )
-            except Exception:  # noqa: BLE001 - partial results remain usable
+            except Exception as exc:  # noqa: BLE001 - partial results remain usable
+                logger.debug(
+                    "Provider %s candidate search failed or timed out: %s",
+                    name,
+                    redact_secrets(str(exc)),
+                )
                 errors.append(
                     {
                         "provider": name,
@@ -3992,6 +4477,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=400, detail="A chapter or volume number is required"
             )
+
+        def finish() -> dict[str, Any]:
+            logger.info(
+                "Automatic chapter search for manga %s chapter=%s volume=%s -> state=%s (%s)",
+                manga_id,
+                request.chapter,
+                request.volume,
+                response.get("state"),
+                redact_secrets(str(response.get("message") or "")),
+            )
+            return response
+
         try:
             service.assert_mutations_allowed()
             manga = database.get_manga(manga_id)
@@ -4013,7 +4510,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     state="downloaded",
                     message="This chapter is already in the library.",
                 )
-                return response
+                return finish()
             if database.enforce_complete_volumes and request.chapter is not None:
                 response.update(
                     state="volumes_only",
@@ -4023,7 +4520,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "until a complete volume is offered."
                     ),
                 )
-                return response
+                return finish()
 
             direct_ids = [str(release["id"]) for release in direct_releases]
             preferred = (
@@ -4040,13 +4537,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     state="already_queued",
                     message=f"This chapter is already {str(active['queue_status']).replace('_', ' ')}.",
                 )
-                return response
+                return finish()
             if preferred and all(release.get("blocked") for release in preferred):
                 response.update(
                     state="blocked",
                     message="Every verified release is blocked after a previous failure. Use Interactive Search or retry it from History.",
                 )
-                return response
+                return finish()
             if preferred:
                 queued = await monitor.queue_missing(manga_id, direct_ids)
                 if queued:
@@ -4055,7 +4552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         queued=queued,
                         message="The best verified direct release was queued.",
                     )
-                    return response
+                    return finish()
 
             volumes_only = database.enforce_complete_volumes
             if volumes_only:
@@ -4091,7 +4588,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     state=state,
                     message=f"{reason} Interactive Search is still available.",
                 )
-                return response
+                return finish()
 
             # Whole-volume releases can be selected from Prowlarr by the same
             # deterministic identity and coverage planner used by Wanted.
@@ -4118,9 +4615,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         message="The best verified indexer release was sent to the download client.",
                         errors=errors,
                     )
-                    return response
+                    return finish()
                 response["errors"] = errors
-            return response
+            return finish()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except RecoveryBlocked as exc:
@@ -4163,12 +4660,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             if job["status"] == "queued":
                 await worker.enqueue(job["id"])
+                logger.info("Enqueued download job %s on the worker", job["id"])
             return job
         except KeyError as exc:
+            logger.warning(
+                "Chapter download refused for chapter %s: %s: %s",
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail="Chapter not found") from exc
         except ValueError as exc:
+            logger.warning(
+                "Chapter download refused for chapter %s: %s: %s",
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Chapter download refused for chapter %s: %s: %s",
+                chapter_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/manga/{manga_id}/torrent-search")
@@ -4194,16 +4710,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             download = await torrents.grab(
                 manga_id, request.provider, request.release_id
             )
+            logger.info(
+                "Torrent grabbed: download_id=%s manga=%s release=%s",
+                download.get("id"),
+                manga_id,
+                request.release_id,
+            )
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except QBitTorrentError as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"Unable to add torrent release: {exc}"
             ) from exc
@@ -4216,16 +4770,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             download = await torrents.grab_discovered(
                 manga_id, request.provider, request.release_id
             )
+            logger.info(
+                "Torrent grabbed: download_id=%s manga=%s release=%s",
+                download.get("id"),
+                manga_id,
+                request.release_id,
+            )
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except QBitTorrentError as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Torrent grab refused for manga %s provider=%s release=%s: %s: %s",
+                manga_id,
+                request.provider,
+                request.release_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"Unable to add Prowlarr release: {exc}"
             ) from exc
@@ -4262,14 +4854,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def adopt_foreign_torrent(info_hash: str, request: TorrentAdoptRequest):
         try:
             download = await torrents.adopt(info_hash, request.manga_id)
+            logger.info(
+                "Torrent adopted: download_id=%s manga=%s info_hash=%s",
+                download.get("id"),
+                request.manga_id,
+                info_hash,
+            )
             return _public_torrent_download(download, settings)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Torrent adopt refused for info_hash=%s manga=%s: %s: %s",
+                info_hash,
+                request.manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning(
+                "Torrent adopt refused for info_hash=%s manga=%s: %s: %s",
+                info_hash,
+                request.manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except QBitTorrentError as exc:
+            logger.warning(
+                "Torrent adopt refused for info_hash=%s manga=%s: %s: %s",
+                info_hash,
+                request.manga_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/torrents/{download_id}/import")
@@ -4296,10 +4915,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404, detail="Torrent job not found"
             ) from exc
         except (ValueError, FileNotFoundError) as exc:
+            logger.warning(
+                "Torrent import refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Torrent import refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Torrent import refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=500, detail=f"Torrent import failed: {exc}"
             ) from exc
@@ -4313,10 +4950,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404, detail="Torrent job not found"
             ) from exc
         except ValueError as exc:
+            logger.warning(
+                "Torrent retry refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Torrent retry refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
+            logger.warning(
+                "Torrent retry refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=502, detail=f"Torrent retry failed: {exc}"
             ) from exc
@@ -4345,6 +5000,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404, detail="Torrent job not found"
             ) from exc
         except QBitTorrentError as exc:
+            logger.warning(
+                "Torrent discard refused for download_id=%s: %s: %s",
+                download_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/jobs")
@@ -4389,14 +5050,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 settings,
             )
         database.resolve_match_review(review_id, "accepted")
+        logger.info(
+            "Match review %s accepted (kind=%s manga=%s candidate=%s)",
+            review_id,
+            review["kind"],
+            review["manga_id"],
+            review["candidate_id"],
+        )
         return {"review": review_id, "resolution": "accepted", "result": result}
 
     @app.post("/api/reviews/{review_id}/reject")
     async def reject_review(review_id: int):
         try:
-            return database.resolve_match_review(review_id, "rejected")
+            review = database.resolve_match_review(review_id, "rejected")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Review not found") from exc
+        logger.info(
+            "Match review %s rejected (kind=%s manga=%s candidate=%s)",
+            review_id,
+            review.get("kind"),
+            review.get("manga_id"),
+            review.get("candidate_id"),
+        )
+        return review
 
     @app.post("/api/system/alerts/{key}/dismiss")
     async def dismiss_alert(key: str, request: DismissAlertRequest):
@@ -4448,10 +5124,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Job retry refused for job %s: %s: %s",
+                job_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (ValueError, sqlite3.IntegrityError) as exc:
+            logger.warning(
+                "Job retry refused for job %s: %s: %s",
+                job_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await worker.enqueue(job["id"])
+        logger.info("Enqueued download job %s on the worker", job["id"])
         return job
 
     @app.post("/api/jobs/cancel")
@@ -4465,6 +5154,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 failed.append({"id": job_id, "error": "Job not found"})
             except ValueError as exc:
                 failed.append({"id": job_id, "error": str(exc)})
+        if failed:
+            logger.warning("Job cancel partially failed: %s", failed)
+        logger.info("Cancelled jobs: %s", [item.get("id") for item in removed])
         return {"removed": removed, "failed": failed}
 
     @app.delete("/api/jobs/{job_id}")
@@ -4474,6 +5166,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
         except ValueError as exc:
+            logger.warning(
+                "Job delete refused for job %s: %s: %s",
+                job_id,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/wanted")
@@ -4486,6 +5184,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         previous = wanted_cache["compact_payload" if compact else "payload"]
         if cached and not fresh and previous is not None:
             payload = previous
+            logger.debug("Cached Wanted GET scheduled background refresh")
             schedule_wanted_refresh()
         else:
             payload = await cached_wanted_payload(compact=compact, fresh=fresh)
@@ -4503,6 +5202,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             service.assert_mutations_allowed()
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Wanted search refused (recovery blocked): %s",
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return await monitor.search_wanted(trigger="manual")
 
@@ -4566,6 +5269,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         outcome = await service.recover_degraded_chapters(manga_id)
         for item in outcome["requeued"]:
             await worker.enqueue(int(item["job_id"]))
+            logger.info("Enqueued download job %s on the worker", item["job_id"])
         return outcome
 
     @app.get("/api/monitor/status")
@@ -4621,7 +5325,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # reader must always show the same thing.
         try:
             orphans = service.library_orphans_summary(refresh=False)
-        except Exception:  # noqa: BLE001 - a scan failure is not an alert
+        except Exception as exc:  # noqa: BLE001 - a scan failure is not an alert
+            logger.debug(
+                "Alert computation degraded: orphan scan failed: %s",
+                redact_secrets(str(exc)),
+            )
             orphans = {"count": 0, "folders": []}
         if orphans.get("count"):
             names = ", ".join(item["folder"] for item in orphans["folders"])
@@ -4678,8 +5386,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "detail": f"{usage.free // (1024**3)} GiB free of {usage.total // (1024**3)} GiB at {path}",
                         }
                     )
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug(
+                    "Alert computation degraded: disk usage OSError for %s: %s",
+                    path,
+                    redact_secrets(str(exc)),
+                )
         suwayomi_activity = (
             suwayomi_runtime.activity() if settings.suwayomi_managed else ""
         )
@@ -4892,9 +5604,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/system/komga/refresh")
     async def refresh_komga_now():
         if not service.komga_refresh_status()["enabled"]:
+            logger.warning("Manual Komga refresh refused: Komga is not configured")
             raise HTTPException(status_code=409, detail="Komga is not configured")
         result = await service.refresh_komga_library(reason="manual")
         if not result.get("ready"):
+            logger.warning(
+                "Manual Komga refresh refused (502): %s",
+                redact_secrets(str(result.get("error") or result)),
+            )
             raise HTTPException(status_code=502, detail=result)
         return result
 
@@ -4919,6 +5636,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             minimum = normalize_log_level(level) if level else None
         except ValueError as exc:
+            logger.debug(
+                "Log tail rejected: invalid level %s", redact_secrets(str(level))
+            )
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"lines": await run_api_blocking(tail_log, settings, lines, minimum)}
 
@@ -4928,6 +5648,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         known = {item["name"] for item in await run_api_blocking(log_files, settings)}
         path = log_directory(settings) / name
         if name not in known or not path.is_file():
+            logger.debug(
+                "Log download refused: unknown log file %s", redact_secrets(name)
+            )
             raise HTTPException(status_code=404, detail="Unknown log file")
         return FileResponse(
             path,
@@ -4944,6 +5667,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with backup_lock:
                 return await asyncio.to_thread(backups.create)
         except (sqlite3.Error, OSError, ValueError, TimeoutError) as exc:
+            logger.error(
+                "Backup creation failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=500,
                 detail=f"Backup failed ({type(exc).__name__}); check storage and permissions",
@@ -4955,6 +5684,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with backup_lock:
                 return await asyncio.to_thread(backups.verify, name)
         except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            logger.warning(
+                "Backup verify failed for %s: %s: %s",
+                redact_secrets(name),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(409, "Backup is missing or failed validation") from exc
 
     @app.get("/api/system/backups/{name}/download")
@@ -4964,6 +5699,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             path = backups.export_path(name)
         except (ValueError, OSError) as exc:
+            logger.debug("Backup download refused: %s not found", redact_secrets(name))
             raise HTTPException(404, "Backup not found") from exc
         return FileResponse(
             path,
@@ -5020,10 +5756,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             applied = update_settings(settings, database, changes)
         except ValueError as exc:
+            logger.warning(
+                "Settings update rejected 400: %s (requested keys: %s)",
+                redact_secrets(str(exc)),
+                sorted(changes),
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         refresh = None
         if "log_level" in applied:
             apply_log_level(settings)
+            logger.info("Log level changed to %s via settings", settings.log_level)
         if settings.metadata_enabled and not metadata_was_enabled:
             refresh = metadata.start_bulk_refresh(force=True)
         if {
@@ -5045,8 +5787,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if monitor_fields.intersection(applied):
             if monitor_was_enabled or monitor.task is not None:
                 await monitor.stop()
+                logger.info(
+                    "Monitor stopped after settings change (interval=%ss)",
+                    settings.monitor_interval_seconds,
+                )
             if settings.monitor_enabled:
                 await monitor.start()
+                logger.info(
+                    "Monitor started after settings change (interval=%ss)",
+                    settings.monitor_interval_seconds,
+                )
         provider_fields = {
             "suwayomi_enabled",
             "suwayomi_url",
@@ -5074,6 +5824,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await suwayomi_runtime.stop()
             elif suwayomi_runtime.installed() and changed and suwayomi_runtime.running:
                 await suwayomi_runtime.stop()
+                logger.info(
+                    "Managed Suwayomi restart task started after settings change"
+                )
                 asyncio.create_task(
                     start_managed_suwayomi(), name="tankarr-suwayomi-restart"
                 )
@@ -5082,6 +5835,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 and settings.suwayomi_idle_shutdown_minutes <= 0
                 and not suwayomi_runtime.running
             ):
+                logger.info(
+                    "Managed Suwayomi restart task started after settings change"
+                )
                 asyncio.create_task(
                     start_managed_suwayomi(), name="tankarr-suwayomi-restart"
                 )
@@ -5131,6 +5887,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         )
                         service.last_komga_library_alignment = alignment
 
+                logger.info(
+                    "Komga full sync task started (tankarr-komga-full-sync) "
+                    "after settings change"
+                )
                 task = asyncio.create_task(
                     synchronize_reader(), name="tankarr-komga-full-sync"
                 )
@@ -5152,6 +5912,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or "komga_refresh_interval_minutes" in applied
         ):
             service.reset_komga_refresh_schedule()
+        logger.info("Settings updated; applied keys: %s", sorted(applied))
         return {
             "applied": applied,
             "settings": settings_view(settings, database),
@@ -5189,6 +5950,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/settings/test/reader")
     async def test_reader(changes: dict[str, object] | None = None):
+        result = await _probe_reader(changes)
+        logger.debug(
+            "Settings probe reader -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
+
+    async def _probe_reader(changes: dict[str, object] | None = None):
         allowed = {
             "reader_kind",
             "reader_url",
@@ -5309,6 +6079,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _require_managed_suwayomi() -> None:
         if not settings.suwayomi_managed:
+            logger.warning(
+                "Suwayomi action refused: managed mode is off (external mode)"
+            )
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -5329,8 +6102,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 async with suwayomi_runtime.retain():
                     yield
             except SuwayomiRuntimeBusy as exc:
+                logger.warning(
+                    "Suwayomi action refused/failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except SuwayomiRuntimeError as exc:
+                logger.warning(
+                    "Suwayomi action refused/failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         return _session()
@@ -5365,14 +6148,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             await suwayomi_runtime.install()
         except SuwayomiRuntimeBusy as exc:
+            logger.warning(
+                "Suwayomi action install refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except SuwayomiRuntimeError as exc:
+            logger.warning(
+                "Suwayomi action install refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         ready = await suwayomi_runtime.wait_ready()
         defaults: list[str] = []
         if ready:
             await _adopt_managed_suwayomi()
             defaults = await install_language_catalogue()
+        logger.info("Suwayomi action install succeeded (ready=%s)", ready)
         return {
             **_suwayomi_runtime_status(),
             "ready": ready,
@@ -5383,18 +6177,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def suwayomi_restart():
         _require_managed_suwayomi()
         if not suwayomi_runtime.installed():
+            logger.warning("Suwayomi action restart refused: Suwayomi is not installed")
             raise HTTPException(status_code=409, detail="Suwayomi is not installed")
         try:
             await suwayomi_runtime.restart()
         except SuwayomiRuntimeError as exc:
+            logger.warning(
+                "Suwayomi action restart refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         ready = await suwayomi_runtime.wait_ready()
+        logger.info("Suwayomi action restart succeeded (ready=%s)", ready)
         return {**_suwayomi_runtime_status(), "ready": ready}
 
     @app.post("/api/system/suwayomi/stop")
     async def suwayomi_stop():
         _require_managed_suwayomi()
         await suwayomi_runtime.stop(operator=True)
+        logger.info("Suwayomi action stop succeeded")
         return _suwayomi_runtime_status()
 
     @app.get("/api/system/suwayomi/extensions")
@@ -5417,6 +6219,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - surface the engine's error
+            logger.warning(
+                "Suwayomi action list-extensions refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         return {"extensions": extensions, "count": len(extensions)}
 
@@ -5429,6 +6236,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Suwayomi action list-languages refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         return {"languages": languages}
 
@@ -5477,6 +6289,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _require_managed_suwayomi()
         pkg_name = str(payload.get("pkg_name") or "").strip()
         if not pkg_name.startswith("eu.kanade.tachiyomi.extension."):
+            logger.warning(
+                "Suwayomi action extension-toggle refused 400: unknown extension "
+                "package %s",
+                redact_secrets(pkg_name),
+            )
             raise HTTPException(status_code=400, detail="Unknown extension package")
         try:
             async with _managed_suwayomi_session():
@@ -5486,7 +6303,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - surface the engine's error
+            logger.warning(
+                "Suwayomi action extension-toggle refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
+        logger.info(
+            "Suwayomi action extension-toggle succeeded (pkg_name=%s installed=%s)",
+            pkg_name,
+            bool(payload.get("installed", True)),
+        )
         return result
 
     @app.post("/api/system/suwayomi/test")
@@ -5507,6 +6334,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Suwayomi action test-sources refused/failed: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
         selected_ids = {str(item) for item in settings.suwayomi_source_id_set}
         candidates = [
@@ -5580,11 +6412,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if selected is None:
             for item in probe_registry.values():
                 await item.aclose()
-            return {
+            result = {
                 "ok": False,
                 "provider": provider_name,
                 "error": f"{provider_name} is disabled",
             }
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         timeout = 30.0
         try:
             details = await asyncio.wait_for(selected.healthcheck(), timeout=timeout)
@@ -5609,13 +6448,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ):
                     if key in details:
                         result[key] = details[key]
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
             return result
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {
+            result = {
                 "ok": False,
                 "provider": provider_name,
                 "error": f"{type(exc).__name__}: {exc}"[:300],
             }
+            logger.debug(
+                "Settings probe provider/%s -> ok=%s error=%s",
+                provider_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         finally:
             for item in probe_registry.values():
                 await item.aclose()
@@ -5638,9 +6490,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = ProwlarrClient(candidate)
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
+        logger.debug(
+            "Settings probe prowlarr -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/internet-archive")
     async def test_internet_archive(changes: dict[str, object] | None = None):
@@ -5652,9 +6510,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = InternetArchiveClient(candidate)
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe internet-archive -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/komga")
     async def test_komga_shortcut(changes: dict[str, object] | None = None):
@@ -5675,12 +6539,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not candidate.komga_link_enabled:
-            return {"ok": False, "error": "Komga shortcut is disabled"}
+            result = {"ok": False, "error": "Komga shortcut is disabled"}
+            logger.debug(
+                "Settings probe komga -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         probe_client = KomgaClient(candidate)
         try:
-            return await probe_client.probe_catalogue()
+            result = await probe_client.probe_catalogue()
         except Exception as exc:  # noqa: BLE001 - connection failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
+        logger.debug(
+            "Settings probe komga -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/qbittorrent")
     async def test_qbittorrent(changes: dict[str, object] | None = None):
@@ -5703,13 +6579,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = QBitTorrentClient(candidate)
         if not probe_client.configured:
-            return {"ok": False, "error": "qBittorrent is not configured"}
+            result = {"ok": False, "error": "qBittorrent is not configured"}
+            logger.debug(
+                "Settings probe qbittorrent -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
-            return await probe_client.probe()
+            result = await probe_client.probe()
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe qbittorrent -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/sabnzbd")
     async def test_sabnzbd(changes: dict[str, object] | None = None):
@@ -5728,15 +6616,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         probe_client = SABnzbdClient(candidate)
         if not probe_client.configured:
-            return {"ok": False, "error": "SABnzbd is not configured"}
+            result = {"ok": False, "error": "SABnzbd is not configured"}
+            logger.debug(
+                "Settings probe sabnzbd -> ok=%s error=%s",
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
             result = await probe_client.probe()
             await probe_client.ensure_category()
-            return result
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {"ok": False, "error": redact_secrets(str(exc))[:300]}
+            result = {"ok": False, "error": redact_secrets(str(exc))[:300]}
         finally:
             await probe_client.aclose()
+        logger.debug(
+            "Settings probe sabnzbd -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/ntfy")
     async def test_ntfy(changes: dict[str, object] | None = None):
@@ -5748,7 +6647,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await Notifier(candidate).test_delivery()
+        result = await Notifier(candidate).test_delivery()
+        logger.debug(
+            "Settings probe ntfy -> ok=%s error=%s",
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/notifications/{channel}")
     async def test_notification_channel(
@@ -5761,7 +6666,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             candidate = preview_settings(settings, changes or {}, allowed=set(allowed))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await Notifier(candidate).test_delivery(channel)
+        result = await Notifier(candidate).test_delivery(channel)
+        logger.debug(
+            "Settings probe notifications/%s -> ok=%s error=%s",
+            channel,
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.post("/api/settings/test/metadata/{source_name}")
     async def test_metadata_source(
@@ -5784,20 +6696,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not selected.configured:
             for source in sources:
                 await source.aclose()
-            return {"ok": False, "error": selected.unavailable_reason}
+            result = {"ok": False, "error": selected.unavailable_reason}
+            logger.debug(
+                "Settings probe metadata/%s -> ok=%s error=%s",
+                source_name,
+                result["ok"],
+                redact_secrets(str(result.get("error") or "")),
+            )
+            return result
         try:
             query = "one piece" if source_name in SPINE_SOURCE_FLAGS else "one"
             results = await selected.search_series(query, limit=1)
             if source_name in SPINE_SOURCE_FLAGS and not results:
-                return {
+                result = {
                     "ok": False,
                     "error": f"{selected.label} answered but returned no results",
                 }
-            return {"ok": True, "source": selected.label, "results": len(results)}
+            else:
+                result = {"ok": True, "source": selected.label, "results": len(results)}
         except httpx.HTTPStatusError as exc:
             # The status alone tells the operator whether the key is wrong
             # (401/403), the daily quota is spent (429) or the service is down.
-            return {
+            result = {
                 "ok": False,
                 "error": (
                     f"{selected.label} answered HTTP {exc.response.status_code}"
@@ -5805,13 +6725,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
             }
         except Exception as exc:  # noqa: BLE001 - the failure is the result
-            return {
+            result = {
                 "ok": False,
                 "error": f"{type(exc).__name__}: metadata API request failed",
             }
         finally:
             for source in sources:
                 await source.aclose()
+        logger.debug(
+            "Settings probe metadata/%s -> ok=%s error=%s",
+            source_name,
+            result.get("ok"),
+            redact_secrets(str(result.get("error") or "")),
+        )
+        return result
 
     @app.patch("/api/manga/{manga_id}/chapters/{chapter_id}/monitored")
     async def set_chapter_monitored(
@@ -5873,6 +6800,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileExistsError as exc:
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=409 %s",
+                upload_id,
+                redact_secrets(path),
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             message = str(exc)
@@ -5882,8 +6815,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status = 507
             else:
                 status = 400
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=%s %s",
+                upload_id,
+                redact_secrets(path),
+                status,
+                redact_secrets(message),
+            )
             raise HTTPException(status_code=status, detail=message) from exc
         except OSError as exc:
+            logger.warning(
+                "Import upload rejected for upload %s path=%s: status=507 %s",
+                upload_id,
+                redact_secrets(path),
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=507, detail=f"Import upload could not be stored: {exc}"
             ) from exc
@@ -5909,20 +6855,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def start_import(request: ImportRequest):
         try:
             service.assert_mutations_allowed()
-            return importer.start(
+            result = importer.start(
                 [group.model_dump() for group in request.groups], request.language
             )
+            logger.info(
+                "Import started: %s group(s) language=%s",
+                len(request.groups),
+                request.language,
+            )
+            return result
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except FileNotFoundError as exc:
+            logger.warning(
+                "Import start refused 404: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except KeyError as exc:
+            logger.warning("Import start refused 404: target series not found")
             raise HTTPException(
                 status_code=404, detail="Target series not found"
             ) from exc
         except ValueError as exc:
+            logger.warning(
+                "Import start refused 400: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
+            logger.warning(
+                "Import start refused 409 (already running): %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/manga/{manga_id}/manual-import", status_code=201)
@@ -5941,10 +6909,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 confirm_language=request.confirm_language,
             )
         except KeyError as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail="Manga not found") from exc
         except FileNotFoundError as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except LanguageReviewRequired as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s (evidence: %s)",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+                redact_secrets(str(exc.evidence)),
+            )
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -5953,6 +6943,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             ) from exc
         except (ValueError, RuntimeError) as exc:
+            logger.warning(
+                "Manual import refused for manga %s path=%s: %s: %s",
+                manga_id,
+                redact_secrets(request.path),
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/import/status")
@@ -6022,6 +7019,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 manga_id, {CATALOGUE_SOURCE: external_id}
             )
 
+        logger.info(
+            "Scheduled background release-source discovery for manga %s "
+            "(monitor_new=%s, queue_backlog=%s)",
+            manga_id,
+            False,
+            False,
+        )
         schedule_release_source_discovery(
             manga_id, monitor_new=False, queue_backlog=False, before=pin_identity
         )
@@ -6071,6 +7075,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = await readonly_libraries.start_job(
                 root_id, request.kind, groups=groups, monitor=request.monitor
             )
+            logger.info(
+                "Read-only library job started: root=%s kind=%s job_id=%s",
+                root_id,
+                request.kind,
+                job["id"],
+            )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404, detail="Read-only library not found"
@@ -6078,6 +7088,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (FileNotFoundError, ReadOnlyLibraryBusy) as exc:
+            logger.warning(
+                "Read-only library job refused 409 (busy) for root=%s kind=%s: %s: %s",
+                root_id,
+                request.kind,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReadOnlyLibraryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -6125,6 +7142,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             service.assert_mutations_allowed()
             return await monitor.run_cycle()
         except RecoveryBlocked as exc:
+            logger.warning(
+                "Manual monitor run refused (recovery blocked): %s",
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/library/folders/cleanup")
@@ -6158,6 +7179,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def organize_library(dry_run: bool = Query(default=False)):
         result = await service.organize_library(dry_run=dry_run)
         if result["organization_blocked"]:
+            logger.warning(
+                "Library organize refused 409: organization_blocked, warnings=%s",
+                redact_secrets(str(result.get("warnings") or [])),
+            )
             raise HTTPException(status_code=409, detail=result)
         return result
 
@@ -6395,14 +7420,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/system/tasks/{task_id}/run")
     async def run_system_task(task_id: str):
         try:
-            return await tasks.run(task_id)
+            result = await tasks.run(task_id)
+            logger.info("Scheduled task %s started by hand", task_id)
+            return result
         except KeyError as exc:
+            logger.warning(
+                "Run task by hand refused 404: unknown task %s: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(status_code=404, detail="Unknown task") from exc
         except TaskBusy as exc:
+            logger.warning(
+                "Run task by hand refused 409: %s already running: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=409, detail=f"{exc} is already running"
             ) from exc
         except TaskNotRunnable as exc:
+            logger.warning(
+                "Run task by hand refused 409: %s cannot be started by hand: %s",
+                task_id,
+                redact_secrets(str(exc)),
+            )
             raise HTTPException(
                 status_code=409, detail=f"{exc} cannot be started by hand"
             ) from exc

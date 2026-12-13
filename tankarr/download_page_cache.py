@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
+
+from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 class DownloadPageCache:
     def __init__(self, directory: Path, chapter_id: str, urls: Sequence[str]):
         self.directory = directory
+        self.chapter_id = chapter_id
         self.path = directory / ".tankarr-page-cache.json"
         # Signed URLs and credentials must never be saved in a staging ledger.
         manifest = json.dumps([chapter_id, *urls], separators=(",", ":"))
@@ -33,21 +39,47 @@ class DownloadPageCache:
     def get(self, index: int, verify: Callable[[bytes], None]) -> Path | None:
         item = self.files.get(str(index))
         if not isinstance(item, dict):
+            logger.debug(
+                "Page cache miss for chapter %s index %s: no ledger entry",
+                self.chapter_id,
+                index,
+            )
             return None
         name = item.get("name")
         if not isinstance(name, str) or not re.fullmatch(
             rf"{index + 1:04d}\.[a-z0-9]{{1,5}}", name
         ):
+            logger.debug(
+                "Page cache miss for chapter %s index %s: invalid ledger entry name",
+                self.chapter_id,
+                index,
+            )
             return None
         path = self.directory / name
         try:
             if path.is_symlink() or path.stat().st_size != item.get("size"):
+                logger.debug(
+                    "Page cache miss for chapter %s index %s: file changed on disk",
+                    self.chapter_id,
+                    index,
+                )
                 return None
             content = path.read_bytes()
             if hashlib.sha256(content).hexdigest() != item.get("sha256"):
+                logger.debug(
+                    "Page cache miss for chapter %s index %s: content hash mismatch",
+                    self.chapter_id,
+                    index,
+                )
                 return None
             verify(content)
-        except Exception:  # noqa: BLE001 - an invalid cache entry is a cache miss
+        except Exception as exc:  # noqa: BLE001 - an invalid cache entry is a cache miss
+            logger.debug(
+                "Page cache miss for chapter %s index %s: %s",
+                self.chapter_id,
+                index,
+                redact_secrets(f"{type(exc).__name__}: {exc}")[:200],
+            )
             return None
         return path
 
@@ -64,9 +96,14 @@ class DownloadPageCache:
                 encoding="utf-8",
             )
             temporary.replace(self.path)
-        except OSError:
+        except OSError as exc:
             # The downloaded image remains usable even if cache bookkeeping
             # failed. A retry will fetch it again rather than trust its bytes.
+            logger.debug(
+                "Page cache ledger write failed for %s: %s",
+                self.path,
+                redact_secrets(str(exc))[:200],
+            )
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:

@@ -2213,8 +2213,20 @@ class TankarrService:
             self.database.record_page_quality(
                 manga_id, chapter_id, verdict=page_quality.REFUSED, assessment=quality
             )
+            logger.warning(
+                "Page-quality REFUSED chapter %s of %s: kind=%s reason=%s",
+                chapter_id,
+                manga_id,
+                quality.get("refusal_kind"),
+                quality.get("reason"),
+            )
             return None
         if bool(job.get("quality_override")):
+            logger.info(
+                "Length refusal waived for chapter %s of %s: operator override",
+                chapter_id,
+                manga_id,
+            )
             return {
                 **quality,
                 "verdict": page_quality.OK,
@@ -2222,6 +2234,12 @@ class TankarrService:
             }
         witness = self._length_corroborated(manga_id, chapter, quality)
         if witness is not None:
+            logger.info(
+                "Length refusal waived for chapter %s of %s: corroborating witness %s",
+                chapter_id,
+                manga_id,
+                witness,
+            )
             return {
                 **quality,
                 "verdict": page_quality.OK,
@@ -2229,6 +2247,13 @@ class TankarrService:
             }
         self.database.record_page_quality(
             manga_id, chapter_id, verdict=page_quality.REFUSED, assessment=quality
+        )
+        logger.warning(
+            "Page-quality REFUSED chapter %s of %s: kind=%s reason=%s",
+            chapter_id,
+            manga_id,
+            quality.get("refusal_kind"),
+            quality.get("reason"),
         )
         return None
 
@@ -2669,9 +2694,21 @@ class TankarrService:
                 _release_source_key(chapter),
                 reason="served far less page than the work's chapters carry",
             )
+            logger.warning(
+                "Blocked unreadable release %s of %s: %s; source %s failure recorded",
+                chapter_id,
+                manga_id,
+                record.get("reason"),
+                _release_source_key(chapter),
+            )
             alternative = self._best_replacement_for(manga_id, chapter_id)
             if alternative is None:
                 self.database.unblock_release(chapter_id)
+                logger.info(
+                    "No alternative source carries chapter %s of %s; keeping unreadable file",
+                    chapter_id,
+                    manga_id,
+                )
                 kept.append(
                     {
                         "chapter_id": chapter_id,
@@ -2746,6 +2783,13 @@ class TankarrService:
                 manga_id,
                 _release_source_key(chapter),
                 reason="served a chapter in parts that do not add up to it",
+            )
+            logger.warning(
+                "Blocked unreadable release %s of %s: fragment of chapter %s; source %s failure recorded",
+                str(chapter["id"]),
+                manga_id,
+                whole,
+                _release_source_key(chapter),
             )
         try:
             job = await self.create_manual_download_job(str(alternative["id"]))
@@ -2940,14 +2984,30 @@ class TankarrService:
                 # A torrent/usenet offer must go through its own acquisition
                 # path after the book match has been verified.
                 if not self.can_download_release(chapter):
+                    logger.debug(
+                        "Skipping candidate %s of %s: no provider can fetch it",
+                        chapter["id"],
+                        manga_id,
+                    )
                     continue
                 # A fully blocked slot stays visible in Wanted but never
                 # re-queues automatically; History retry unblocks explicitly.
                 if chapter.get("blocked"):
+                    logger.info(
+                        "Slot %s of %s fully blocked; not re-queueing automatically (reason: %s)",
+                        chapter["id"],
+                        manga_id,
+                        chapter.get("blocked"),
+                    )
                     continue
                 # A chapter inside a book the library already holds is not
                 # missing: fetching it again only builds a second edition.
                 if covered and _chapter_int(chapter) in covered:
+                    logger.debug(
+                        "Skipping candidate %s of %s: already covered by owned book",
+                        chapter["id"],
+                        manga_id,
+                    )
                     continue
                 try:
                     jobs.append(
@@ -3094,6 +3154,13 @@ class TankarrService:
             if queued.get(int(job_id)) != selected_id:
                 replacements[int(job_id)] = selected_id
         changed = self.database.retarget_queued_jobs(manga_id, replacements)
+        for job_id, selected_id in replacements.items():
+            logger.info(
+                "Cancelled queued job %s of %s: retargeted to better release %s",
+                job_id,
+                manga_id,
+                selected_id,
+            )
         for job_id in sorted(set(queued) - eligible_job_ids):
             try:
                 self.database.cancel_job(job_id)
@@ -3418,6 +3485,11 @@ class TankarrService:
                     reason=str(job.get("message") or ""),
                     transient=True,
                 )
+                logger.info(
+                    "Job %s failed transiently (scope=service, %s); release NOT blocked, source failure counted",
+                    job_id,
+                    failure_name,
+                )
                 return []
             manga_id = str(job["manga_id"])
             chapter_id = str(job["chapter_id"])
@@ -3426,6 +3498,13 @@ class TankarrService:
             )
             if blocked is None:
                 return []
+            logger.warning(
+                "Blocked failed release %s of %s (job %s): %s",
+                chapter_id,
+                manga_id,
+                job_id,
+                redact_secrets(str(job.get("message") or "Download failed")),
+            )
             # A source that keeps failing on this work stops being tried first;
             # every healthy source is preferred until it imports again.
             try:
@@ -3639,6 +3718,12 @@ class TankarrService:
                 ):
                     continue
                 if frontier is not None and beyond_chapter_limit(slot, frontier):
+                    logger.debug(
+                        "Skipping slot beyond chapter frontier of %s (chapter %s > %s)",
+                        manga_id,
+                        slot.get("chapter"),
+                        frontier,
+                    )
                     continue
                 if slot["available"]:
                     monitored_releases = [
@@ -8577,6 +8662,11 @@ class TankarrService:
         if job is None:
             # A queued job can be deliberately removed by a delete operation
             # while its stale ID is still waiting in DownloadWorker's queue.
+            logger.info(
+                "Job %s left unclaimed: acquisition not allowed (origin=%s)",
+                job_id,
+                queued.get("origin"),
+            )
             return
         try:
             if chapter["language"] != job["requested_language"]:
@@ -8623,13 +8713,18 @@ class TankarrService:
                 concurrency=self.settings.download_concurrency,
             )
             download_seconds = monotonic() - download_started
-            self.database.record_source_circuit(
-                source_gate_key(
-                    chapter.get("provider"),
-                    chapter.get("source_url"),
-                    chapter.get("source_name"),
-                )
+            circuit_key = source_gate_key(
+                chapter.get("provider"),
+                chapter.get("source_url"),
+                chapter.get("source_name"),
             )
+            circuit_open = (
+                self.database.source_retry_at(circuit_key)
+                > datetime.now(UTC).timestamp()
+            )
+            self.database.record_source_circuit(circuit_key)
+            if circuit_open:
+                logger.info("Source circuit closed for %s after a success", circuit_key)
 
             # A source can serve a well-formed archive of thumbnails, or one
             # episode chopped into fragments. The pages are the only evidence
@@ -8670,6 +8765,13 @@ class TankarrService:
             if quality["verdict"] == page_quality.DEGRADED:
                 verdict = self._settle_degraded_download(job, manga, chapter, quality)
                 if verdict is None:
+                    logger.warning(
+                        "Download refused by page-quality gate for job %s (%s %s): %s",
+                        job_id,
+                        chapter.get("source_name") or chapter.get("provider"),
+                        chapter.get("chapter"),
+                        quality.get("reason"),
+                    )
                     raise DegradedPagesError(
                         f"{chapter.get('source_name') or chapter.get('provider')} "
                         f"{quality['reason']}"
@@ -8750,6 +8852,14 @@ class TankarrService:
                     result_path=destination,
                     language_evidence=evidence,
                 )
+            logger.info(
+                "Download job %s completed: %s -> %s (%s pages, %.1fs)",
+                job_id,
+                chapter.get("title") or chapter.get("chapter"),
+                destination,
+                len(pages),
+                download_seconds,
+            )
             await self.notifier.chapter_imported(manga, chapter)
         except RecoveryBlocked:
             async with self._mutation_lock:
@@ -8764,15 +8874,30 @@ class TankarrService:
             if isinstance(
                 exc, (ProviderUnavailableError, ProviderRequestError, httpx.HTTPError)
             ):
-                self.database.record_source_circuit(
-                    source_gate_key(
-                        chapter.get("provider"),
-                        chapter.get("source_url"),
-                        chapter.get("source_name"),
-                    ),
+                circuit_key = source_gate_key(
+                    chapter.get("provider"),
+                    chapter.get("source_url"),
+                    chapter.get("source_name"),
+                )
+                with self.database.connect() as connection:
+                    circuit_row = connection.execute(
+                        "SELECT failures FROM source_circuit WHERE source_key=?",
+                        (circuit_key,),
+                    ).fetchone()
+                circuit_failures = (int(circuit_row[0]) + 1) if circuit_row else 1
+                circuit_deadline = self.database.record_source_circuit(
+                    circuit_key,
                     error=type(exc).__name__,
                     detail=failure_detail,
                 )
+                if circuit_deadline > datetime.now(UTC).timestamp():
+                    logger.warning(
+                        "Source circuit OPEN for %s: failure %s (#%s), next retry at %s",
+                        circuit_key,
+                        type(exc).__name__,
+                        circuit_failures,
+                        circuit_deadline,
+                    )
             failed_detail: str | None = None
             try:
                 published_state = (
@@ -8816,17 +8941,16 @@ class TankarrService:
                     ) and transient_attempt <= self.TRANSIENT_RETRIES:
                         # Retry a temporary engine or page-transfer failure
                         # within the existing bound, retaining verified pages.
+                        next_retry_at = datetime.now(UTC).timestamp() + min(
+                            600,
+                            self.TRANSIENT_PAUSE_SECONDS * 2 ** (transient_attempt - 1),
+                        )
                         self.database.update_job(
                             job_id,
                             status="queued",
                             progress=0.0,
                             retry_count=transient_attempt,
-                            next_retry_at=datetime.now(UTC).timestamp()
-                            + min(
-                                600,
-                                self.TRANSIENT_PAUSE_SECONDS
-                                * 2 ** (transient_attempt - 1),
-                            ),
+                            next_retry_at=next_retry_at,
                             failure_code=type(exc).__name__,
                             failure_scope="service",
                             message=(
@@ -8834,23 +8958,43 @@ class TankarrService:
                                 f"retrying: {failure_detail}"
                             )[:500],
                         )
+                        logger.info(
+                            "Download job %s transient failure (attempt %s/%s, %s); retry at %s",
+                            job_id,
+                            transient_attempt,
+                            self.TRANSIENT_RETRIES,
+                            type(exc).__name__,
+                            next_retry_at,
+                        )
                         retain_download_pages = True
                     else:
-                        self.database.update_job(
-                            job_id,
-                            status="failed",
-                            failure_code=type(exc).__name__,
-                            failure_scope="service"
+                        failure_scope = (
+                            "service"
                             if (
                                 isinstance(exc, ProviderUnavailableError)
                                 or getattr(exc, "transient", False) is True
                                 or type(exc).__name__ in self.TRANSIENT_FAILURE_NAMES
                             )
-                            else "release",
+                            else "release"
+                        )
+                        self.database.update_job(
+                            job_id,
+                            status="failed",
+                            failure_code=type(exc).__name__,
+                            failure_scope=failure_scope,
                             next_retry_at=0,
                             message=failure_detail,
                         )
                         failed_detail = failure_detail
+                        logger.warning(
+                            "Download job %s failed (chapter %s, manga %s, scope=%s, code=%s): %s",
+                            job_id,
+                            chapter["id"],
+                            manga["id"],
+                            failure_scope,
+                            type(exc).__name__,
+                            failure_detail,
+                        )
             except KeyError:
                 # Deletion is allowed to remove queued history. A defensive
                 # no-op keeps a stale worker ID from killing the worker task.

@@ -9,6 +9,7 @@ to the after-import action.
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -17,6 +18,8 @@ import httpx
 from tankarr.config import Settings
 from tankarr.http import async_client
 from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 class SABnzbdError(RuntimeError):
@@ -71,19 +74,37 @@ class SABnzbdClient:
             payload = response.json()
         except httpx.HTTPStatusError as exc:
             # httpx quotes the full URL, API key included: report the status only.
+            logger.warning(
+                "SABnzbd refused request mode=%s: HTTP %s",
+                mode,
+                exc.response.status_code,
+            )
             raise SABnzbdError(
                 f"SABnzbd answered HTTP {exc.response.status_code}"
             ) from None
         except httpx.HTTPError as exc:
+            logger.warning(
+                "SABnzbd refused request mode=%s: %s",
+                mode,
+                redact_secrets(str(exc))[:300],
+            )
             raise SABnzbdError(
                 redact_secrets(str(exc))
                 or f"SABnzbd request failed: {type(exc).__name__}"
             ) from None
         if isinstance(payload, dict) and payload.get("status") is False:
+            logger.warning(
+                "SABnzbd refused request mode=%s: %s",
+                mode,
+                redact_secrets(
+                    str(payload.get("error") or "SABnzbd refused the request")
+                )[:300],
+            )
             raise SABnzbdError(
                 str(payload.get("error") or "SABnzbd refused the request")[:300]
             )
         if not isinstance(payload, dict):
+            logger.warning("SABnzbd refused request mode=%s: invalid payload", mode)
             raise SABnzbdError("SABnzbd returned an invalid payload")
         return payload
 
@@ -116,6 +137,9 @@ class SABnzbdClient:
         )
         ids = payload.get("nzo_ids") or []
         if not ids:
+            logger.warning(
+                "SABnzbd add_nzb_url returned no job id (name=%s)", name[:200]
+            )
             raise SABnzbdError("SABnzbd accepted the NZB but returned no job id")
         return str(ids[0])
 
@@ -136,7 +160,13 @@ class SABnzbdClient:
         state = await self.job_state(nzo_id)
         if state is None:
             return
-        self._validate_category(state)
+        try:
+            self._validate_category(state)
+        except SABnzbdError:
+            logger.warning(
+                "Refusing delete: job %s outside Tankarr's SABnzbd category", nzo_id
+            )
+            raise
         if state["where"] == "queue":
             await self._call(
                 "queue", name="delete", value=nzo_id, del_files=1 if delete_files else 0

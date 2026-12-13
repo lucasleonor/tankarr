@@ -17,11 +17,14 @@ outside the stored map and never establish coverage or duplicate files.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 RANGE_PATTERN = re.compile(r"^\s*0*(\d+(?:\.\d+)?)\s*[-–~]\s*0*(\d+(?:\.\d+)?)\s*$")
 # Quality/edition suffixes groups append to numbers ("73 LQ", "73-75 HQ",
@@ -397,6 +400,14 @@ def downgrade_sparse_maps(entries: Iterable[MapEntry]) -> list[MapEntry]:
         filled = len(whole) / chapter_span if chapter_span else 1.0
         sparse = empty_books * 3 > len(span_volumes) or filled < 0.5
         if not ordered or sparse:
+            logger.info(
+                "Chapter map source %s downgraded to non-exact hints "
+                "(sparse/disordered: ordered=%s, sparse=%s, pairs=%s)",
+                source,
+                ordered,
+                sparse,
+                len(pairs),
+            )
             weak_sources.add(source)
     if not weak_sources and not demoted_entries:
         return items

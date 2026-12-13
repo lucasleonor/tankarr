@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ from typing import Any
 from urllib.parse import unquote
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+logger = logging.getLogger(__name__)
 
 COMMON_ENGLISH_WORDS = frozenset(
     {
@@ -190,12 +193,20 @@ def automatic_english_decision(
         re.IGNORECASE,
     )
     if audit.get("foreign_script_detected") or audit.get("verdict") == "refused":
+        logger.info(
+            "Language audit refused release (foreign_script): %s",
+            "Sampled pages contain another alphabet",
+        )
         return {
             "verdict": "refused",
             "basis": "foreign_script",
             "reason": "Sampled pages contain another alphabet",
         }
     if declared_language != expected_language or expected_language != "en":
+        logger.info(
+            "Language audit refused release (release_language): %s",
+            "Release language does not match the series language",
+        )
         return {
             "verdict": "refused",
             "basis": "release_language",
@@ -209,6 +220,10 @@ def automatic_english_decision(
         for tag in re.findall(r"[\[(][^\])]{1,120}[\])]", unquote(name))
     ]
     if any(contradiction.search(tag) for tag in tags):
+        logger.info(
+            "Language audit refused release (filename_language): %s",
+            "Release or file name declares another language",
+        )
         return {
             "verdict": "refused",
             "basis": "filename_language",
@@ -457,6 +472,7 @@ def audit_english_pages(
             evidence["verdict"] = "refused"
             evidence["foreign_script_detected"] = True
             evidence["reason"] = "Sampled pages use a non-Latin alphabet"
+            logger.debug("OCR-based refusal: %s", evidence["reason"])
         elif foreign_script:
             evidence["script_note"] = (
                 "non-Latin script seen in the artwork, dialogue is English"
