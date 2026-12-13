@@ -768,7 +768,9 @@ ACTIVE_TORRENT_STATUSES = (
     "importing",
     "review",
 )
-TORRENT_STATUSES = frozenset((*ACTIVE_TORRENT_STATUSES, "review", "imported", "failed"))
+TORRENT_STATUSES = frozenset(
+    (*ACTIVE_TORRENT_STATUSES, "review", "imported", "failed", "partial")
+)
 
 
 class ActiveDownloadJobsError(RuntimeError):

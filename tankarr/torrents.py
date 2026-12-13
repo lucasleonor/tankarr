@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import shutil
@@ -121,6 +122,25 @@ class TorrentManager:
     @staticmethod
     def _is_direct(job: dict[str, Any]) -> bool:
         return str(job.get("protocol") or "torrent") == DIRECT_PROTOCOL
+
+    @staticmethod
+    def _accepts_keyword(function, name: str) -> bool:
+        """Whether a callable can receive the keyword ``name``.
+
+        The real ``LibraryImporter`` declares ``force``/``replace_paths``; a
+        substitute that does not (and takes no ``**kwargs``) is simply called
+        without them, keeping its default behavior.
+        """
+        try:
+            parameters = inspect.signature(function).parameters
+        except (TypeError, ValueError):  # not introspectable: assume it accepts
+            return True
+        if name in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
 
     async def start(self) -> None:
         if self.task is not None and not self.task.done():
@@ -438,6 +458,59 @@ class TorrentManager:
             if task is not None and not task.done():
                 task.cancel()
         return await self._recycle_rejected_payload(failed)
+
+    def _download_mount_root(self, job: dict[str, Any]) -> Path | None:
+        """The configured download filesystem this job's payload lives on."""
+        if self._is_direct(job):
+            return self.direct_download_dir
+        key = (
+            "usenet_download_dir"
+            if str(job.get("protocol") or "") == "usenet"
+            else "torrent_download_dir"
+        )
+        configured = getattr(self.settings, key, None)
+        if configured is None:
+            return None
+        return Path(configured)
+
+    def _recycle_bin_root(self, job: dict[str, Any]) -> Path | None:
+        """The service recycle bin root on this job's download filesystem."""
+        from tankarr.download_recycle import BIN_NAME
+
+        root = self._download_mount_root(job)
+        if root is None:
+            return None
+        return root / BIN_NAME
+
+    def _find_retained_content(self, job: dict[str, Any]) -> Path | None:
+        """The retained payload or the recycled one, if either still exists.
+
+        Order: the retained ``content_path``, then ``language_evidence.
+        retired_payload`` validated to stay inside the recycle bin root.
+        """
+        retained = str(job.get("content_path") or "")
+        if retained and Path(retained).exists():
+            return Path(retained)
+        evidence = job.get("language_evidence") or {}
+        retired = str(evidence.get("retired_payload") or "")
+        if retired:
+            bin_root = self._recycle_bin_root(job)
+            if bin_root is not None:
+                resolved = Path(retired).resolve()
+                if resolved.is_relative_to(bin_root.resolve()) and resolved.exists():
+                    return Path(retired)
+        return None
+
+    def _resolve_retained_content(self, job: dict[str, Any]) -> Path:
+        """Find the bytes of a download whose client entry is gone."""
+        retained = self._find_retained_content(job)
+        if retained is not None:
+            return retained
+        raise FileNotFoundError(
+            "The downloaded payload is gone: neither the download client, the "
+            "retained payload nor the recycle bin holds it anymore; Retry fetches "
+            "it again"
+        )
 
     async def sweep_orphans(self) -> dict[str, Any]:
         """Remove Tankarr's own torrents in its category that no job references.
@@ -1310,12 +1383,15 @@ class TorrentManager:
         """
 
         job = self.database.get_torrent_download(download_id)
-        content = job.get("content_path")
-        if not content:
+        # The recorded content_path can be stale: a refusal retired the
+        # payload to the recycle bin. Resolve the retained bytes the
+        # same way import_now does, and keep the error when nothing is left.
+        content = self._find_retained_content(job)
+        if content is None:
             raise FileNotFoundError("This release has no completed content yet")
         scan = await asyncio.to_thread(
             self.importer.scan_torrent_content,
-            Path(content),
+            content,
             release_title=str(job.get("title") or ""),
         )
         language = str(job["language"])
@@ -1372,12 +1448,18 @@ class TorrentManager:
         skip_unnumbered: bool = False,
         selected_paths: set[str] | None = None,
         assigned: dict[str, dict[str, Any]] | None = None,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         self.service.assert_mutations_allowed()
         async with self._operation_lock:
             job = self.database.get_torrent_download(download_id)
-            if job["status"] not in {"completed", "review", "failed"}:
-                raise ValueError("Only completed or review downloads can be imported")
+            # "importing" is not allowed: an import already in flight raises
+            # here (the endpoint answers 409), which is the double-submit guard.
+            if job["status"] not in {"completed", "review", "failed", "partial"}:
+                raise ValueError(
+                    "Only completed, review, failed or partial downloads can be imported"
+                )
             if self._is_direct(job):
                 content = Path(str(job.get("content_path") or ""))
                 if not str(job.get("content_path") or "") or not content.exists():
@@ -1391,6 +1473,8 @@ class TorrentManager:
                     skip_unnumbered=skip_unnumbered,
                     selected_paths=selected_paths,
                     assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
                 )
             if str(job.get("protocol") or "torrent") == "usenet":
                 current_job = await self._poll_usenet(job)
@@ -1403,10 +1487,26 @@ class TorrentManager:
                     skip_unnumbered=skip_unnumbered,
                     selected_paths=selected_paths,
                     assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
                 )
             current = await self.qbittorrent.torrent_info(job["info_hash"])
             if current is None:
-                raise FileNotFoundError("Torrent is missing from qBittorrent")
+                if not force:
+                    raise FileNotFoundError("Torrent is missing from qBittorrent")
+                # The torrent left the client (a refusal recycled it, or it
+                # was removed externally): a force import still looks for the
+                # bytes in the retained payload or the recycle bin.
+                return await self._import(
+                    job,
+                    {},
+                    confirm_language=confirm_language,
+                    skip_unnumbered=skip_unnumbered,
+                    selected_paths=selected_paths,
+                    assigned=assigned,
+                    force=force,
+                    replace_paths=replace_paths,
+                )
             current_job = self._record_qbit_state(job, current)
             if current_job["status"] != "completed":
                 raise ValueError("qBittorrent has not completed this download")
@@ -1417,6 +1517,8 @@ class TorrentManager:
                 skip_unnumbered=skip_unnumbered,
                 selected_paths=selected_paths,
                 assigned=assigned,
+                force=force,
+                replace_paths=replace_paths,
             )
 
     def _edition_conflict(self, job: dict[str, Any]) -> str | None:
@@ -1475,6 +1577,8 @@ class TorrentManager:
         skip_unnumbered: bool = False,
         selected_paths: set[str] | None = None,
         assigned: dict[str, dict[str, Any]] | None = None,
+        force: bool = False,
+        replace_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         if self._is_direct(job):
             content = Path(str(job.get("content_path") or ""))
@@ -1487,7 +1591,19 @@ class TorrentManager:
         elif str(job.get("protocol") or "torrent") == "usenet":
             content = self.sabnzbd.local_content_path(current)
         else:
-            content = self.qbittorrent.local_content_path(current)
+            if force and not current:
+                # No client entry anymore: the retained payload or the recycle
+                # bin are the only places the bytes can still be.
+                content = self._resolve_retained_content(job)
+            else:
+                content = self.qbittorrent.local_content_path(current)
+                if force and not content.exists():
+                    # The client's copy is gone (refused and recycled, or
+                    # removed externally): fall back to the retained payload
+                    # or the recycle bin when they still hold the bytes.
+                    retained = self._find_retained_content(job)
+                    if retained is not None:
+                        content = retained
         if (job.get("language_evidence") or {}).get("translation_request"):
             translations = getattr(self, "translations", None)
             if translations is None:
@@ -1516,19 +1632,33 @@ class TorrentManager:
             selected_paths = set(job["selected_paths"])
         if assigned is None:
             assigned = job.get("assigned")
-        if selected_paths is None and assigned is None:
+        if selected_paths is None and assigned is None and not force:
+            # An explicit force import overrides the edition refusal too.
             conflict = self._edition_conflict(job)
             if conflict:
                 return await self._refuse_import(job, content, conflict)
         try:
-            result = await self.importer.import_torrent_download(
+            # The importer's force/replace_paths default off; forward them only
+            # when set and only to callables that accept them, so an unforced
+            # import is byte-for-byte the old call.
+            importer_call = self.importer.import_torrent_download
+            force_kwargs: dict[str, Any] = {}
+            if force and self._accepts_keyword(importer_call, "force"):
+                force_kwargs["force"] = True
+            if replace_paths and self._accepts_keyword(importer_call, "replace_paths"):
+                force_kwargs["replace_paths"] = set(replace_paths)
+            result = await importer_call(
                 job,
                 content,
                 confirm_language=confirm_language,
                 skip_unnumbered=skip_unnumbered or not confirm_language,
                 selected_paths=selected_paths,
                 assigned=assigned,
-                automatic_decision=not confirm_language,
+                # A force import is an explicit operator decision: it runs in
+                # manual mode, so the importer must not auto-drop files whose
+                # number does not canonicalize or dedup identical copies.
+                automatic_decision=not confirm_language and not force,
+                **force_kwargs,
             )
         except LanguageReviewRequired as exc:
             return await self._refuse_import(
@@ -1591,17 +1721,38 @@ class TorrentManager:
             return await self._refuse_import(
                 job, content, import_message, evidence=evidence
             )
+        # Some selected files did not land (already owned, or skipped for
+        # another reason): the release is partially imported, not failed, and
+        # the payload stays retained so the rest can still be force-imported.
+        partial = bool(already_owned or extra_decisions)
+        total_books = imported_books + already_owned + len(extra_decisions)
+        logger.info(
+            "Imported %d book(s) for %s (%d already owned, %d other skipped%s)",
+            imported_books,
+            redact_secrets(str(job.get("title") or "")),
+            already_owned,
+            len(extra_decisions),
+            ", forced" if force else "",
+        )
         updated = self.database.update_torrent_download(
             job["id"],
-            status="imported",
+            status="partial" if partial else "imported",
             progress=1,
             content_path=content,
             imported_paths=result["paths"],
             language_evidence=evidence,
-            message=import_message,
+            message=(
+                f"Imported {imported_books} of {total_books} books"
+                if partial
+                else import_message
+            ),
         )
         usenet = str(job.get("protocol") or "torrent") == "usenet"
-        if self._is_direct(job):
+        if partial:
+            # The remaining files must stay reachable for a later force
+            # import: keep the client entry and the payload in place.
+            pass
+        elif self._is_direct(job):
             # The staging copy has done its job; the library holds the book.
             self._discard_direct_files(job)
             updated = self.database.update_torrent_download(

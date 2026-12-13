@@ -167,12 +167,40 @@ decision and how many files confirmed English. Dialogue confirmation needs
 distinct multi-letter English words, so repeated one-letter OCR fragments
 cannot count as dialogue. Prowlarr also checks explicit raw tags and flags.
 
-A script guess on pages the OCR could not read is not treated as evidence. A
-refused import stays in **Activity** with its reason and evidence and is not
-retried automatically. Its files stay on the download mount when that mount is
-read-only; otherwise they are moved to a recycle folder on the download
-filesystem. The Docker image includes Tesseract; when running from source,
-install it yourself.
+A script guess on pages the OCR could not read is not treated as evidence.
+The Docker image includes Tesseract; when running from source, install it
+yourself.
+
+### Refused releases wait for your decision
+
+A refused import is never retried automatically. It stays in **Activity** with
+its reason and evidence until you decide what to do with it, and leaves
+Activity only when you act on it or when its payload is gone.
+
+**Force import** on a refused row imports the release on your explicit
+decision, overriding the refusal, and the job's evidence records that the
+import was forced next to the original per-file verdicts. One unified panel
+on the Activity page serves every refusal type: the release's file list with
+a checkbox per file, editable volume/chapter inputs pre-filled with the
+auto-detected numbers (the manual file mapping for packs Tankarr could not
+place), and a "replace existing" toggle for slots the library already owns,
+which retires the old file to the recycle bin with a receipt instead of
+deleting it. A language refusal imports as-is once forced; the bytes are read
+from the retained payload or from the recycle bin, never re-downloaded, and
+if they are gone the force import fails with a clear error.
+
+### What happens to a refused payload
+
+A refused download is detached from the download client without deleting its
+bytes, and the payload is moved to the recycle bin on the download filesystem.
+The recycle bin for refused payloads is the service-managed
+`.tankarr-download-recycle` folder, journalled so an interrupted move is
+recovered on the next start. Its files are removed for good by the nightly
+maintenance after **Recycle bin retention (days)**
+(`TANKARR_RECYCLE_BIN_RETENTION_DAYS`, seven by default, Settings → Data). On
+a read-only download mount the payload cannot be moved, so it is retained in
+place for review instead. Either way, a later **Force import** finds the
+bytes in the download folder or in that recycle bin.
 
 ## Chapters or volumes
 
@@ -506,6 +534,9 @@ refused if anything changed since the preview.
 - Download jobs survive restarts. A chapter interrupted by a restart goes back
   into the queue, and a torrent or Usenet import resumes.
 - A failed download can be retried from **History** with **Retry download**.
+  A refused release is not retried on its own: it stays in **Activity** while
+  its payload is still available and moves to **History** once you act on it — see
+  [Language per release and the OCR language audit](#language-per-release-and-the-ocr-language-audit).
 - `downloads_paused`, set through `PUT /api/settings`, holds pending chapter
   downloads across restarts: active chapters finish, local imports continue,
   and setting it back to `false` resumes the queue. The automatic searches have

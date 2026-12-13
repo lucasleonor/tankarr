@@ -327,6 +327,7 @@
   "Discord webhook URL": "URL del webhook Discord",
   "Discover reader": "Rileva il lettore",
   "Dismiss": "Ignora",
+  "Dismiss this release? The download client keeps its files.": "Ignorare questa release? Il client di download conserva i propri file.",
   "Download anyway: accept this chapter although it is shorter than the series' usual (unreadable strips can never be accepted)": "Scarica comunque: accetta questo capitolo anche se è più corto del solito per la serie (le strisce illeggibili non possono mai essere accettate)",
   "Download diagnostics": "Diagnostica dei download",
   "Download every available chapter, then keep watching for new releases.": "Scarica ogni capitolo disponibile, poi continua a controllare le nuove uscite.",
@@ -847,7 +848,7 @@
   "Open a book to read chapters stored inside it.": "Apri un libro per leggere i capitoli che contiene.",
   "Open in {client}": "Apri in {client}",
   "Open navigation": "Apri la navigazione",
-  "Open on archive.org": "Apri su archive.org",
+  "Open on {source}": "Apri su {source}",
   "Open series": "Apri la serie",
   "Open settings": "Apri le impostazioni",
   "Open source": "Apri la fonte",
@@ -874,6 +875,7 @@
   "Packaging": "Impacchettamento",
   "Page concurrency": "Concorrenza delle pagine",
   "Page pressure": "Pressione delle pagine",
+  "Partial": "Parziale",
   "Page {page} of {total}": "Pagina {page} di {total}",
   "Paged": "A pagine",
   "Paged reading direction": "Direzione di lettura a pagine",
@@ -996,10 +998,12 @@
   "Reject this source for the series": "Rifiuta questa fonte per la serie",
   "Reject this source…": "Rifiuta questa fonte…",
   "Reject {source} for this series": "Rifiuta {source} per questa serie",
+  "Rejected": "Rifiutato",
   "Release": "Release",
   "Release history unavailable: {error}": "Cronologia delle release non disponibile: {error}",
   "Release import failed.": "Importazione della release non riuscita.",
   "Release imported.": "Release importata.",
+  "Release dismissed.": "Release ignorata.",
   "Release monitoring": "Monitoraggio delle uscite",
   "Release removed.": "Release rimossa.",
   "Release requeued.": "Release rimessa in coda.",
@@ -1401,6 +1405,7 @@
   "Unmonitored — click to monitor": "Non monitorato — clicca per monitorare",
   "Unreachable": "Non raggiungibile",
   "Unsaved changes": "Modifiche non salvate",
+  "Unselect all": "Deseleziona tutto",
   "Untitled release": "Release senza titolo",
   "Untracked library files": "File della libreria non tracciati",
   "Up to date": "Aggiornata",
@@ -1674,6 +1679,10 @@
     "one": "{count} file scaricato. Le anteprime della prima e dell'ultima pagina si caricano scorrendo.",
     "other": "{count} file scaricati. Le anteprime della prima e dell'ultima pagina si caricano scorrendo."
   },
+  "{count} existing files will be replaced — the current files are moved to the recycle bin, not deleted.": {
+    "one": "{count} file esistente verrà sostituito — il file attuale viene spostato nel cestino, non eliminato.",
+    "other": "{count} file esistenti verranno sostituiti — i file attuali vengono spostati nel cestino, non eliminati."
+  },
   "{count} expected chapters are not exposed by the current download-provider index.": "{count} capitoli previsti non sono esposti dall'indice attuale dei provider di download.",
   "{count} expected volumes are not exposed by the current download-provider index.": "{count} volumi previsti non sono esposti dall'indice attuale dei provider di download.",
   "{count} extensions updated": {
@@ -1764,6 +1773,10 @@
   "{count} releases from this source will be removed from Tankarr.": {
     "one": "{count} release di questa fonte verrà rimossa da Tankarr.",
     "other": "{count} release di questa fonte verranno rimosse da Tankarr."
+  },
+  "{count} replaceable": {
+    "one": "{count} sostituibile",
+    "other": "{count} sostituibili"
   },
   "{count} restarts": {
     "one": "{count} riavvio",
@@ -1863,6 +1876,7 @@
   "{reason}. Tankarr replaces it from another source when one carries the chapter; until then the file is kept.": "{reason}. Tankarr lo sostituisce da un'altra fonte quando una offre il capitolo; fino ad allora il file viene conservato.",
   "{reason}. The exact link can still be saved.": "{reason}. Il collegamento esatto può comunque essere salvato.",
   "{scope} unavailable: {error}": "{scope} non disponibile: {error}",
+  "{selected} of {total} selected": "{selected} di {total} selezionati",
   "{shown} of {total} history records": "{shown} di {total} voci di cronologia",
   "{shown} of {total} rows": "{shown} di {total} righe",
   "{shown} of {total} series": "{shown} di {total} serie",
@@ -1948,5 +1962,27 @@
   "{count} torrents in Tankarr's qBittorrent category were not added by Tankarr. Choose their series to track them here and import them like any other download.": {
     "one": "{count} torrent nella categoria qBittorrent di Tankarr non è stato aggiunto da Tankarr. Scegli la sua serie per seguirlo qui e importarlo come ogni altro download.",
     "other": "{count} torrent nella categoria qBittorrent di Tankarr non sono stati aggiunti da Tankarr. Scegli la loro serie per seguirli qui e importarli come ogni altro download."
-  }
+  },
+  "Already in library": "Già in biblioteca",
+  "Chapter for {path}": "Capitolo per {path}",
+  "Contested slot": "Slot conteso",
+  "Force import": "Importa forzatamente",
+  "Force import started.": "Importazione forzata avviata.",
+  "Force import {count} files": {
+    "one": "Importa forzatamente {count} file",
+    "other": "Importa forzatamente {count} file"
+  },
+  "Import this release anyway, overriding the refusal. Pick the files to import and correct the detected volume or chapter where needed.": "Importa comunque questa release, ignorando il rifiuto. Scegli i file da importare e correggi il volume o il capitolo rilevato dove necessario.",
+  "Loading files…": "Caricamento dei file…",
+  "No number detected": "Nessun numero rilevato",
+  "Replace all": "Sostituisci tutti",
+  "Replace existing": "Sostituisci esistente",
+  "Replace none": "Sostituisci nessuno",
+  "Replace the existing book for {path}": "Sostituisci il libro esistente per {path}",
+  "Select at least one file to import.": "Seleziona almeno un file da importare.",
+  "Select file {path}": "Seleziona il file {path}",
+  "Skipped files ({count})": "File saltati ({count})",
+  "The file list could not be loaded: {error}": "Impossibile caricare l'elenco dei file: {error}",
+  "This release has no importable files": "Questa release non contiene file importabili",
+  "Volume for {path}": "Volume per {path}"
 }

@@ -20,11 +20,16 @@ import {
   useApp,
   Spinner,
 } from "../components";
-import type { TorrentDownload, Job, QueueSeriesSummary } from "../types";
+import type { TorrentContents, TorrentDownload, Job, QueueSeriesSummary } from "../types";
 import { locale, t, tn } from "../i18n";
 
 const TERMINAL = new Set(["completed", "failed"]);
-const TORRENT_TERMINAL = new Set(["imported", "failed", "review"]);
+// Refusal retention states: the payload is still on disk (retained in place,
+// still seeding, or moved to the service recycle bin) so the operator can
+// still decide; the row then stays in the active queue.
+const RETAINED_QBIT_STATES = new Set(["review_required", "seeding", "recycle_pending"]);
+// The unified force-import panel serves every refusal type alike.
+const FORCEABLE_TORRENT_STATUSES = new Set(["completed", "review", "failed", "partial"]);
 const ACTIVE_STATUSES = ["running", "downloading", "packaging", "importing", "queued"];
 const PAGE_SIZE = 15;
 
@@ -43,6 +48,32 @@ function normalized(value: string): string {
     .normalize("NFKD")
     .replace(/\p{Diacritic}/gu, "")
     .toLocaleLowerCase();
+}
+
+// The payload of a refused release still exists: retained in place, pending
+// recycle, or moved to the recycle bin within its retention window. A partial
+// import keeps its payload on purpose, so the rest of the release can still
+// be force-imported while the row stays actionable.
+function torrentPayloadRetained(job: TorrentDownload): boolean {
+  if (job.qbit_state && RETAINED_QBIT_STATES.has(job.qbit_state)) return true;
+  const retired = job.language_evidence?.retired_payload;
+  if (typeof retired === "string" && retired.length > 0) return true;
+  if (job.status === "partial" && job.content_path) return true;
+  return false;
+}
+
+/** A failed/review/partial row awaits the operator's decision while its payload exists. */
+function awaitingDecision(job: TorrentDownload): boolean {
+  return (
+    (job.status === "failed" || job.status === "review" || job.status === "partial") &&
+    torrentPayloadRetained(job)
+  );
+}
+
+function isTorrentTerminal(job: TorrentDownload): boolean {
+  if (job.status === "imported") return true;
+  if (job.status === "failed" || job.status === "review") return !torrentPayloadRetained(job);
+  return false;
 }
 
 function activityState(section: ActivitySection): Exclude<ActivityStateFilter, "all"> {
@@ -73,6 +104,7 @@ export default function ActivityPage() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [rowsBySeries, setRowsBySeries] = useState<Record<string, Job[]>>({});
   const [torrentBusy, setTorrentBusy] = useState(false);
+  const [forceTarget, setForceTarget] = useState<TorrentDownload | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkRemove, setConfirmBulkRemove] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -179,7 +211,7 @@ export default function ActivityPage() {
     }
   };
   const activeTorrents = useMemo(
-    () => torrentJobs.filter((job) => !TORRENT_TERMINAL.has(job.status)),
+    () => torrentJobs.filter((job) => !isTorrentTerminal(job)),
     [torrentJobs],
   );
   // One queue, whatever fetched it: releases are grouped by series and every
@@ -395,6 +427,26 @@ export default function ActivityPage() {
     }
   };
 
+  // One submit per panel: force + selected_paths + assigned + replace_paths.
+  // The endpoint runs the import synchronously and a big pack can take a
+  // while, so the modal closes at once and the request runs in the
+  // background: the UI stays usable while we wait, and the toast plus the
+  // refreshed list land when the response settles.
+  const submitForceImport = (job: TorrentDownload, options: ForceImportOptions) => {
+    setForceTarget((current) => (current?.id === job.id ? null : current));
+    void api
+      .importTorrent(job.id, options)
+      .then((result) => {
+        if (result && typeof result === "object" && "status" in result && result.status === "failed") {
+          notify("error", "message" in result ? String(result.message) : t("Release import failed."));
+        } else {
+          notify("success", t("Force import started."));
+        }
+        void refreshTorrents();
+      })
+      .catch((caught) => notify("error", String(caught)));
+  };
+
   return (
     <div className="page">
       {Object.entries(loadErrors).map(([key, message]) => (
@@ -536,7 +588,7 @@ export default function ActivityPage() {
                     : busyRelease.chapter_hint
                       ? t("Chapter {number}", { number: busyRelease.chapter_hint })
                       : t("Release"),
-                  pill: torrentPill(busyRelease.status),
+                  pill: torrentPill(busyRelease),
                   progress: busyRelease.progress,
                   message: "",
                 }
@@ -587,7 +639,7 @@ export default function ActivityPage() {
                   <table className="table responsive-list-table queue-table">
                     <tbody>
                       {entry.torrents.map((job) => {
-                        const rowPill = torrentPill(job.status);
+                        const rowPill = torrentPill(job);
                         const books = releaseBooks(job);
                         const importedBooks = books.filter((book) => book.imported).length;
                         return (
@@ -664,6 +716,9 @@ export default function ActivityPage() {
                             >
                               <StatusPill kind={rowPill.kind}>{rowPill.label}</StatusPill>
                               <ProgressBar value={job.progress} />
+                              {awaitingDecision(job) && job.message ? (
+                                <div className="muted small queue-item-detail">{job.message}</div>
+                              ) : null}
                             </td>
                             <td className="col-actions" data-label={t("Actions")}>
                               <div className="queue-row-actions">
@@ -677,10 +732,10 @@ export default function ActivityPage() {
                                   >
                                     <Icon name="external" size={15} />
                                   </a>
-                                ) : job.protocol === "http" && job.source_url ? (
+                                ) : job.source_url ? (
                                   <a
                                     className="btn btn-ghost btn-icon"
-                                    title={t("Open on archive.org")}
+                                    title={t("Open on {source}", { source: job.indexer || job.source })}
                                     href={job.source_url}
                                     target="_blank"
                                     rel="noreferrer"
@@ -697,6 +752,31 @@ export default function ActivityPage() {
                                     onClick={() => void torrentAction(() => api.importTorrent(job.id), t("Release imported."))}
                                   >
                                     <Icon name="library" size={15} />
+                                  </button>
+                                ) : null}
+                                {FORCEABLE_TORRENT_STATUSES.has(job.status) ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-icon"
+                                    title={t("Force import")}
+                                    disabled={torrentBusy}
+                                    onClick={() => setForceTarget(job)}
+                                  >
+                                    <Icon name="upload" size={15} />
+                                  </button>
+                                ) : null}
+                                {job.status === "failed" || job.status === "partial" ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-icon"
+                                    title={t("Dismiss")}
+                                    disabled={torrentBusy}
+                                    onClick={() => {
+                                      if (window.confirm(t("Dismiss this release? The download client keeps its files.")))
+                                        void torrentAction(() => api.discardTorrent(job.id, false), t("Release dismissed."));
+                                    }}
+                                  >
+                                    <Icon name="close" size={15} />
                                   </button>
                                 ) : null}
                                 <button
@@ -717,7 +797,7 @@ export default function ActivityPage() {
                         );
                       })}
                       {rows.map((job) => {
-                        const rowPill = jobStatusPill(job.status);
+                        const rowPill = torrentPill(job);
                         return (
                           <tr key={`job-${job.id}`} className="queue-item-row">
                             <td className="col-select" data-label={t("Select")}>
@@ -824,6 +904,13 @@ export default function ActivityPage() {
           </p>
         </Modal>
       ) : null}
+      {forceTarget ? (
+        <ForceImportPanel
+          job={forceTarget}
+          onClose={() => setForceTarget(null)}
+          onSubmit={(options) => submitForceImport(forceTarget, options)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -854,8 +941,296 @@ function releaseBooks(job: TorrentDownload): { label: string; imported: boolean 
   return [];
 }
 
-function torrentPill(status: string) {
-  if (status === "completed") return { kind: "info", label: t("Downloaded") };
-  if (status === "checking") return { kind: "info", label: t("Checking") };
-  return jobStatusPill(status);
+// Anything with a status, a message and language evidence (a torrent release
+// or a chapter job) can ask for its pill.
+type PillJob = {
+  status: string;
+  message?: string | null;
+  language_evidence?: Record<string, unknown> | null;
+};
+
+// A failed import refusal is a decision, not a failure: the import said
+// "Import refused…" or the language evidence verdict asked for a review.
+function isImportRefusal(job: PillJob): boolean {
+  if (job.message?.startsWith("Import refused")) return true;
+  return job.language_evidence?.verdict === "review";
+}
+
+function torrentPill(job: PillJob) {
+  if (job.status === "completed") return { kind: "info", label: t("Downloaded") };
+  if (job.status === "checking") return { kind: "info", label: t("Checking") };
+  if (job.status === "partial") return { kind: "warn", label: t("Partial") };
+  if (job.status === "failed" && isImportRefusal(job)) return { kind: "danger", label: t("Rejected") };
+  return jobStatusPill(job.status);
+}
+
+type ForceImportOptions = {
+  force: boolean;
+  selectedPaths: string[];
+  assigned: { path: string; volume?: string; chapter?: string }[];
+  replacePaths: string[];
+};
+
+type ForceFileRow = {
+  path: string;
+  size: number;
+  pages: number;
+  numbered: boolean;
+  contested: boolean;
+  alreadyOwned: boolean;
+  selected: boolean;
+  volume: string;
+  chapter: string;
+  replace: boolean;
+};
+
+// One unified panel for every refusal type: the release's files with a
+// per-file select, editable volume/chapter pre-filled from auto-detection,
+// and a replace-existing toggle for slots the library already owns. A single
+// submit sends force + selected_paths + assigned + replace_paths.
+function ForceImportPanel({
+  job,
+  onClose,
+  onSubmit,
+}: {
+  job: TorrentDownload;
+  onClose: () => void;
+  onSubmit: (options: ForceImportOptions) => void;
+}) {
+  const [rows, setRows] = useState<ForceFileRow[] | null>(null);
+  const [skipped, setSkipped] = useState<TorrentContents["skipped"]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    setError(null);
+    setRows(null);
+    api.torrentContents(job.id)
+      .then((contents) => {
+        setRows(
+          contents.files.map((file) => ({
+            path: file.path,
+            size: file.size,
+            pages: file.pages,
+            numbered: file.numbered,
+            contested: file.contested,
+            alreadyOwned: file.already_owned,
+            selected: true,
+            volume: file.volume ?? "",
+            chapter: file.chapter ?? "",
+            replace: false,
+          })),
+        );
+        setSkipped(contents.skipped);
+      })
+      .catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      });
+  }, [job.id]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const updateRow = (path: string, changes: Partial<ForceFileRow>) => {
+    setRows((current) => current?.map((row) => (row.path === path ? { ...row, ...changes } : row)) ?? current);
+  };
+
+  const selectedCount = rows?.filter((row) => row.selected).length ?? 0;
+  const allSelected = rows !== null && rows.length > 0 && selectedCount === rows.length;
+  const replaceableCount = rows?.filter((row) => row.alreadyOwned).length ?? 0;
+  const replacedSelected = rows?.filter((row) => row.selected && row.replace).length ?? 0;
+
+  // One toggle above the table: select every row, then unselect every row.
+  const toggleAll = () => {
+    if (!rows || rows.length === 0) return;
+    setRows(rows.map((row) => ({ ...row, selected: !allSelected })));
+  };
+
+  // Second toggle pair: replace (or keep) every slot the library already owns.
+  const setAllReplace = (replace: boolean) => {
+    if (!rows) return;
+    setRows(rows.map((row) => (row.alreadyOwned ? { ...row, replace } : row)));
+  };
+
+  const submit = () => {
+    if (!rows || busy || selectedCount === 0) return;
+    const selected = rows.filter((row) => row.selected);
+    setBusy(true);
+    onSubmit({
+      force: true,
+      selectedPaths: selected.map((row) => row.path),
+      assigned: selected.map((row) => ({
+        path: row.path,
+        volume: row.volume.trim() || undefined,
+        chapter: row.chapter.trim() || undefined,
+      })),
+      replacePaths: selected.filter((row) => row.replace).map((row) => row.path),
+    });
+  };
+
+  return (
+    <Modal
+      wide
+      className="modal-force-import"
+      title={t("Force import")}
+      onClose={() => !busy && onClose()}
+      footer={
+        <>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
+            {t("Cancel")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || !rows || selectedCount === 0}
+            onClick={submit}
+          >
+            {busy ? <Spinner /> : <Icon name="upload" size={15} />}{" "}
+            {tn(selectedCount, "Force import {count} file", "Force import {count} files")}
+          </button>
+        </>
+      }
+    >
+      <p className="muted small">
+        {t("Import this release anyway, overriding the refusal. Pick the files to import and correct the detected volume or chapter where needed.")}
+      </p>
+      {job.message ? <p className="warn-text small">{job.message}</p> : null}
+      {error ? (
+        <div className="panel">
+          <p className="warn-text">{t("The file list could not be loaded: {error}", { error })}</p>
+          <button type="button" className="btn" onClick={load}>
+            {t("Retry")}
+          </button>
+        </div>
+      ) : rows === null ? (
+        <p role="status">
+          <Spinner /> {t("Loading files…")}
+        </p>
+      ) : rows.length === 0 ? (
+        <EmptyState icon="comics" title={t("This release has no importable files")} />
+      ) : (
+        <>
+          <div className="toolbar-group force-import-select">
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={toggleAll}>
+              {allSelected ? t("Unselect all") : t("Select all")}
+            </button>
+            <span className="muted small">
+              {t("{selected} of {total} selected", { selected: selectedCount, total: rows.length })}
+            </span>
+            {replaceableCount ? (
+              <>
+                <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAllReplace(true)}>
+                  {t("Replace all")}
+                </button>
+                <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAllReplace(false)}>
+                  {t("Replace none")}
+                </button>
+                <span className="muted small">
+                  {tn(replaceableCount, "{count} replaceable", "{count} replaceable")}
+                </span>
+              </>
+            ) : null}
+          </div>
+          {replacedSelected ? (
+            <div className="banner banner-warn">
+              <Icon name="alert" />{" "}
+              {tn(replacedSelected, "{count} existing file will be replaced — the current file is moved to the recycle bin, not deleted.", "{count} existing files will be replaced — the current files are moved to the recycle bin, not deleted.")}
+            </div>
+          ) : null}
+          <div className="data-table-frame force-import-table">
+          <table className="table">
+            <thead>
+              <tr>
+                <th className="col-select">
+                  <span className="visually-hidden">{t("Select")}</span>
+                </th>
+                <th>{t("File")}</th>
+                <th>{t("Volume")}</th>
+                <th>{t("Chapter")}</th>
+                <th>{t("Replace existing")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.path}>
+                  <td className="col-select">
+                    <input
+                      type="checkbox"
+                      checked={row.selected}
+                      aria-label={t("Select file {path}", { path: row.path })}
+                      onChange={(event) => updateRow(row.path, { selected: event.target.checked })}
+                    />
+                  </td>
+                  <td>
+                    <span className="import-path" title={row.path}>
+                      {row.path}
+                    </span>
+                    <div className="muted small">
+                      {formatBytes(row.size)}
+                      {row.pages ? ` · ${tn(row.pages, "{count} page", "{count} pages")}` : ""}
+                      {row.numbered ? "" : ` · ${t("No number detected")}`}
+                      {row.contested ? ` · ${t("Contested slot")}` : ""}
+                      {row.alreadyOwned ? ` · ${t("Already in library")}` : ""}
+                    </div>
+                  </td>
+                  <td>
+                    <input
+                      className="input"
+                      value={row.volume}
+                      placeholder={t("Volume")}
+                      aria-label={t("Volume for {path}", { path: row.path })}
+                      disabled={!row.selected}
+                      onChange={(event) => updateRow(row.path, { volume: event.target.value })}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      className="input"
+                      value={row.chapter}
+                      placeholder={t("Chapter")}
+                      aria-label={t("Chapter for {path}", { path: row.path })}
+                      disabled={!row.selected}
+                      onChange={(event) => updateRow(row.path, { chapter: event.target.value })}
+                    />
+                  </td>
+                  <td>
+                    {row.alreadyOwned ? (
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={row.replace}
+                          disabled={!row.selected}
+                          aria-label={t("Replace the existing book for {path}", { path: row.path })}
+                          onChange={(event) => updateRow(row.path, { replace: event.target.checked })}
+                        />
+                      </label>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          </div>
+        </>
+      )}
+      {rows && selectedCount === 0 ? (
+        <p className="warn-text small">{t("Select at least one file to import.")}</p>
+      ) : null}
+      {skipped.length ? (
+        // Rendered in every state, empty file list included, so "no
+        // importable files" still says why each entry was skipped.
+        <details className="queue-coverage" open={rows !== null && rows.length === 0}>
+          <summary>{t("Skipped files ({count})", { count: skipped.length })}</summary>
+          <div className="queue-coverage-items">
+            {skipped.map((entry, index) => (
+              <span key={`${entry.path ?? "skipped"}-${index}`} className="waiting">
+                {[entry.path, entry.reason].filter(Boolean).join(" — ")}
+              </span>
+            ))}
+          </div>
+        </details>
+      ) : null}
+    </Modal>
+  );
 }

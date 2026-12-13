@@ -4289,6 +4289,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     for book in request.assigned or []
                 }
                 or None,
+                force=request.force,
+                replace_paths=(
+                    set(request.replace_paths)
+                    if request.replace_paths is not None
+                    else None
+                ),
             )
             return _public_torrent_download(download, settings)
         except KeyError as exc:
@@ -4300,6 +4306,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RecoveryBlocked as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
+            logger.error(
+                "Torrent import endpoint failed for download %s: %s",
+                download_id,
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=500, detail=f"Torrent import failed: {exc}"
             ) from exc
