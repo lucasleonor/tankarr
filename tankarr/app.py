@@ -6411,15 +6411,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = datetime.now(UTC).timestamp()
         with database.connect() as connection:
             counts = database_samples(connection)
-            circuit_rows = connection.execute(
-                "SELECT source_key, next_retry_at FROM source_circuit"
-            ).fetchall()
         circuits = [
             (
-                str(source_key).partition(":")[2] or str(source_key),
-                1 if float(next_retry_at) > now else 0,
+                source_key.partition(":")[2] or source_key,
+                1 if next_retry_at > now else 0,
             )
-            for source_key, next_retry_at in circuit_rows
+            for source_key, next_retry_at in database.list_source_circuits()
         ]
         return render_metrics(
             counts=counts,
