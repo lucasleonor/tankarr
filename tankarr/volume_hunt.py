@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from tankarr.internet_archive import PROVIDER_NAME as DIRECT_PROVIDER
+from tankarr.redaction import redact_secrets
 from tankarr.release_kind import classify_release, title_matches_release
 from tankarr.torrent_utils import release_match_score
 
@@ -244,6 +245,9 @@ def pick_release(
     candidates = []
     for release in results:
         if release.get("download"):
+            logger.debug(
+                "Release %s not a candidate: already grabbed", release.get("id")
+            )
             continue  # already grabbed or being grabbed
         release_title = str(release.get("title") or "")
         if _identity_review_reason(
@@ -253,14 +257,26 @@ def pick_release(
             # publisher, only a release that *starts* with the title can be
             # the work; the rest ("Queen of Mars", "Biker Mice from Mars")
             # are other works and not even a question, family or no family.
+            logger.debug(
+                "Release %s not a candidate: title does not lead with the work title",
+                release.get("id"),
+            )
             continue
         kind = classify_release(
             title=str(release.get("title") or ""), size_bytes=release.get("size_bytes")
         )
         if kind.kind == "rejected" or kind.kind == "chapter":
+            logger.debug(
+                "Release %s not a candidate: kind=%s", release.get("id"), kind.kind
+            )
             continue
         if kind.kind == "pack":
             if volume not in kind.volumes:
+                logger.debug(
+                    "Release %s not a candidate: pack does not contain volume %s",
+                    release.get("id"),
+                    volume,
+                )
                 continue
             # A pack is safe when it stays inside the work and is mostly what
             # the library is missing. One that runs past the work's last
@@ -280,12 +296,22 @@ def pick_release(
                     f"pack of {len(covered)} volumes beyond the work's {volume_count}"
                 )
                 release["_review_resolution"] = "rejected"
+                logger.debug(
+                    "Release %s not a candidate: %s",
+                    release.get("id"),
+                    release["_review"],
+                )
                 continue
             if not wanted:
                 release["_review"] = (
                     f"pack of {len(covered)} volumes, none of them missing"
                 )
                 release["_review_resolution"] = "rejected"
+                logger.debug(
+                    "Release %s not a candidate: %s",
+                    release.get("id"),
+                    release["_review"],
+                )
                 continue
             if useful < 0.5:
                 # Inside the work, but mostly books already owned: whether that
@@ -294,6 +320,11 @@ def pick_release(
                     release,
                     f"pack of {len(covered)} volumes, "
                     f"{len(covered & wanted)} of them missing",
+                )
+                logger.debug(
+                    "Release %s not a candidate: %s",
+                    release.get("id"),
+                    release.get("_review"),
                 )
                 continue
         else:
@@ -308,12 +339,22 @@ def pick_release(
                     and not hinted
                     and not release.get("chapter")
                 ):
+                    logger.debug(
+                        "Release %s not a candidate: volume hint %s != %s",
+                        release.get("id"),
+                        hinted,
+                        volume,
+                    )
                     continue
         if release_match_score(
             title, str(release.get("title") or "")
         ) < 100 or not title_matches_release(
             title, str(release.get("title") or ""), creators
         ):
+            logger.debug(
+                "Release %s not a candidate: title does not match the work",
+                release.get("id"),
+            )
             continue
         identity_review = _identity_review_reason(
             title, str(release.get("title") or ""), publishers, creators
@@ -322,12 +363,21 @@ def pick_release(
             identity_review = None
         if identity_review:
             _ask_or_decide(release, identity_review)
+            logger.debug(
+                "Release %s not a candidate: %s",
+                release.get("id"),
+                release.get("_review"),
+            )
             continue
         score = max(
             (rank_release(release, name) for name in publishers),
             default=rank_release(release, None),
         )
         if score[0] < 0:
+            logger.debug(
+                "Release %s not a candidate: dead torrent (no seeders)",
+                release.get("id"),
+            )
             continue
         # A single book beats a pack that happens to contain it.
         candidates.append(((0 if kind.kind == "pack" else 1, *score), release))
@@ -598,6 +648,12 @@ async def hunt_volumes(
             for release in result.get("results") or []:
                 pooled.setdefault(str(release.get("id")), release)
         except Exception as exc:  # noqa: BLE001 - the indexers may still offer books
+            logger.warning(
+                "Volume hunt for %s: query %s failed: %s",
+                manga["id"],
+                manga["title"],
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
             errors.append(f"Internet Archive: {type(exc).__name__}: {exc}"[:200])
     search_sources = {"sources": ("prowlarr",)} if direct_available else {}
     for query in (
@@ -617,6 +673,12 @@ async def hunt_volumes(
                 **search_sources,
             )
         except Exception as exc:  # noqa: BLE001 - next query / next cycle
+            logger.warning(
+                "Volume hunt for %s: query %s failed: %s",
+                manga["id"],
+                query,
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
             errors.append(f"{query!r}: {type(exc).__name__}: {exc}"[:200])
             continue
         errors.extend(str(error)[:200] for error in result.get("errors") or [])
@@ -661,6 +723,12 @@ async def hunt_volumes(
                     **search_sources,
                 )
             except Exception as exc:  # noqa: BLE001 - next query / next cycle
+                logger.warning(
+                    "Volume hunt for %s: query %s failed: %s",
+                    manga["id"],
+                    query,
+                    redact_secrets(f"{type(exc).__name__}: {exc}"),
+                )
                 errors.append(f"{query!r}: {type(exc).__name__}: {exc}"[:200])
                 continue
             found = False
@@ -756,6 +824,13 @@ async def hunt_volumes(
             manga.get("title"),
             [item["volumes"] for item in grabbed],
         )
+    logger.info(
+        "Volume hunt for %s: %s wanted volume(s), %s grabbed, %s error(s)",
+        manga.get("id"),
+        len(wanted),
+        len(grabbed),
+        len(errors),
+    )
     return {
         "grabbed": grabbed,
         "errors": errors,

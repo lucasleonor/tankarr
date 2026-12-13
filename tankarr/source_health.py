@@ -11,9 +11,12 @@ tried: demotion is an ordering, never an exclusion.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Weight of the newest outcome in the success average: high enough that a
 # broken source sinks within a handful of failures, low enough that one bad
@@ -92,13 +95,26 @@ def update(
     if ok and bytes_downloaded > 0 and seconds > 0:
         sample = bytes_downloaded / seconds
         speed = sample if speed <= 0 else speed + ALPHA * (sample - speed)
-    return {
+    record = {
         "attempts": int(previous.get("attempts") or 0) + 1,
         "failures": int(previous.get("failures") or 0) + (0 if ok else 1),
         "ema_success": ema,
         "ema_speed_bps": speed,
         "updated_at": current.isoformat(timespec="seconds"),
     }
+    if (
+        previous
+        and not is_unhealthy(previous, now=current)
+        and is_unhealthy(record, now=current)
+    ):
+        logger.info(
+            "Source %s demoted (score=%.3f < %.2f after %s attempts)",
+            previous.get("source_key"),
+            score(record, now=current),
+            UNHEALTHY_SCORE,
+            record["attempts"],
+        )
+    return record
 
 
 def score(row: Mapping[str, Any], *, now: datetime | None = None) -> float:
