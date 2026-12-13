@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 from collections.abc import Callable
 from typing import Any
@@ -13,8 +14,11 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query
 
 from tankarr.assemble import AssemblyConflict, BookAssembler
+from tankarr.redaction import redact_secrets
 from tankarr.series_units import load_series_units
 from tankarr.service import LibraryUnavailable, RecoveryBlocked, UnsafeLibraryPath
+
+logger = logging.getLogger(__name__)
 
 
 class BookAssemblyBatch:
@@ -72,6 +76,10 @@ class BookAssemblyBatch:
         if confirmation_snapshot is None or not hmac.compare_digest(
             confirmation_snapshot, plan["confirmation_snapshot"]
         ):
+            logger.warning(
+                "Assembly refused for %s: confirmation snapshot mismatch (stale preview)",
+                manga_id,
+            )
             raise AssemblyConflict(
                 "Series or files changed. Preview all covered books again"
             )
@@ -103,11 +111,16 @@ class BookAssemblyBatch:
 
     async def run_automatic(self, *, limit: int = 4) -> dict[str, Any]:
         result: dict[str, Any] = {"assembled": 0, "errors": []}
-        if (
-            not self.service.settings.assemble_books_automatically
-            or self._busy()
-            or self.service.settings.restored_safe_mode
-        ):
+        enabled = bool(self.service.settings.assemble_books_automatically)
+        busy = self._busy() if enabled else False
+        safe_mode = bool(self.service.settings.restored_safe_mode)
+        if not enabled or busy or safe_mode:
+            logger.debug(
+                "Automatic assembly skipped: enabled=%s busy=%s safe_mode=%s",
+                enabled,
+                busy,
+                safe_mode,
+            )
             return result
         self.service.assert_mutations_allowed()
         with self.database.connect() as connection:
@@ -131,8 +144,20 @@ class BookAssemblyBatch:
                 if not group["can_assemble"]:
                     continue
                 if attempted >= limit or self._busy():
+                    logger.info(
+                        "Automatic assembly pass: assembled=%s errors=%s (limit=%s)",
+                        result["assembled"],
+                        len(result["errors"]),
+                        limit,
+                    )
                     return result
                 if not self.service.settings.assemble_books_automatically:
+                    logger.info(
+                        "Automatic assembly pass: assembled=%s errors=%s (limit=%s)",
+                        result["assembled"],
+                        len(result["errors"]),
+                        limit,
+                    )
                     return result
                 try:
                     attempted += 1
@@ -151,6 +176,12 @@ class BookAssemblyBatch:
                     LibraryUnavailable,
                     UnsafeLibraryPath,
                 ) as exc:
+                    logger.warning(
+                        "Assembly failed for manga %s volume %s: %s",
+                        manga_id,
+                        group["volume"],
+                        redact_secrets(f"{type(exc).__name__}: {exc}"),
+                    )
                     result["errors"].append(
                         {
                             "manga_id": manga_id,
@@ -158,6 +189,12 @@ class BookAssemblyBatch:
                             "message": str(exc),
                         }
                     )
+        logger.info(
+            "Automatic assembly pass: assembled=%s errors=%s (limit=%s)",
+            result["assembled"],
+            len(result["errors"]),
+            limit,
+        )
         return result
 
 

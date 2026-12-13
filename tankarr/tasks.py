@@ -128,9 +128,13 @@ class TaskRegistry:
 
         task = self._tasks[task_id]
         if task.run is None:
+            logger.warning(
+                "Task %s (%s) refused: not runnable by hand", task_id, task.name
+            )
             raise TaskNotRunnable(task.name)
         lock = self._locks[task_id]
         if lock.locked():
+            logger.warning("Task %s (%s) refused: busy", task_id, task.name)
             raise TaskBusy(task.name)
         async with lock:
             started = time.monotonic()
@@ -154,6 +158,14 @@ class TaskRegistry:
                 )
             finally:
                 record["duration_ms"] = int((time.monotonic() - started) * 1000)
+            if ok:
+                logger.info(
+                    "Task %s run by hand finished in %sms ok=%s result=%s",
+                    task.name,
+                    record["duration_ms"],
+                    ok,
+                    redact_secrets(json.dumps(_jsonable(result), default=str)[:200]),
+                )
             return {
                 "ok": ok,
                 "error": record["last_error"],
