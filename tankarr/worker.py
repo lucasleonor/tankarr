@@ -284,12 +284,13 @@ class DownloadWorker:
     async def _run_slot(self, slot: int) -> None:
         while True:
             await self._wait_for_downloads()
-            while slot >= self._pipeline_depth():
+            if slot >= self._pipeline_depth():
                 logger.debug(
                     "Pipeline slot %s parked: depth %s < slot; waiting",
                     slot,
                     self._pipeline_depth(),
                 )
+            while slot >= self._pipeline_depth():
                 await asyncio.sleep(2)
             token = await self.queue.get()
             requeue = False
