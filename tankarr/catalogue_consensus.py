@@ -34,10 +34,13 @@ expect - not the original's, which the operator can never own in English.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from collections.abc import Iterable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 SPINE = "mangabaka"
 # Records that are not an independent opinion: the series' own origin record
@@ -95,6 +98,14 @@ def count_consensus(records: Iterable[dict[str, Any]], field: str) -> dict[str, 
         return {"value": None, "confidence": UNCONFIRMED, "votes": {}, "agreeing": []}
     if len(votes) == 1:
         ((source, value),) = votes.items()
+        logger.debug(
+            "Catalogue count conflict for field %s: votes %s; keeping %s with "
+            "confidence %s",
+            field,
+            votes,
+            value,
+            LONE,
+        )
         return {
             "value": value,
             "confidence": LONE,
@@ -115,6 +126,14 @@ def count_consensus(records: Iterable[dict[str, Any]], field: str) -> dict[str, 
         value = votes[SPINE] if SPINE in best else votes[best[0]]
         return {"value": value, "confidence": AGREED, "votes": votes, "agreeing": best}
     value = votes.get(SPINE, next(iter(votes.values())))
+    logger.debug(
+        "Catalogue count conflict for field %s: votes %s; keeping %s with "
+        "confidence %s",
+        field,
+        votes,
+        value,
+        CONFLICT,
+    )
     return {"value": value, "confidence": CONFLICT, "votes": votes, "agreeing": []}
 
 

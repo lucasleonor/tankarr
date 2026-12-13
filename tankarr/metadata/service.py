@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -55,7 +56,10 @@ from tankarr.metadata.publications import (
 )
 from tankarr.providers.base import Provider, ProviderHTTP
 from tankarr.reading_direction import infer_reading_direction
+from tankarr.redaction import redact_secrets
 from tankarr.series_summary import automatic_updates_paused
+
+logger = logging.getLogger(__name__)
 
 AUTO_MATCH_THRESHOLD = 0.86
 AUTO_MATCH_MIN_MARGIN = 0.06
@@ -486,7 +490,15 @@ class ArtworkStore:
         self._validate_remote_url(source, str(response.url))
         # Pillow decoding/resizing is CPU/native work, not asynchronous I/O.
         # A large trusted cover must not stall health, queues and API requests.
-        return await asyncio.to_thread(self.prepare_bytes, response.content)
+        try:
+            return await asyncio.to_thread(self.prepare_bytes, response.content)
+        except ValueError as exc:
+            logger.warning(
+                "Artwork from %s rejected: %s",
+                urlparse(str(response.url)).hostname or source,
+                redact_secrets(str(exc)),
+            )
+            raise
 
     def store_bytes(
         self,
@@ -603,6 +615,11 @@ class ArtworkStore:
             for entry in allowed
         )
         if parsed.scheme != "https" or not hostname or not matches:
+            logger.warning(
+                "Refusing untrusted artwork URL for %s: %s",
+                source,
+                redact_secrets(url),
+            )
             raise ValueError(f"Untrusted {source} artwork URL")
 
     @staticmethod
@@ -1067,6 +1084,11 @@ class MetadataService:
                         )
                 except Exception as exc:  # noqa: BLE001 - one title must not stop a cycle
                     message = f"{type(exc).__name__}: {exc}"[:1000]
+                    logger.warning(
+                        "Metadata cycle: series %s failed: %s",
+                        manga["id"],
+                        redact_secrets(message),
+                    )
                     errors.append({"manga_id": manga["id"], "error": message})
                 finally:
                     _release_process_memory()
@@ -1735,6 +1757,13 @@ class MetadataService:
                 self.database.delete_metadata_source_records(
                     manga_id, source=source.name, identity_only=True
                 )
+                logger.debug(
+                    "Metadata source %s not applicable to %s: %s "
+                    "(stored identity removed)",
+                    source.name,
+                    manga_id,
+                    applicability_reason,
+                )
                 status.update(
                     {
                         "state": "not_applicable",
@@ -1798,6 +1827,12 @@ class MetadataService:
                         if str(record.get("external_id") or "") != str(
                             exact["external_id"]
                         ):
+                            logger.warning(
+                                "%s returned a different series identity than the "
+                                "exact correlation %s",
+                                source.label,
+                                exact["external_id"],
+                            )
                             raise ValueError(
                                 f"{source.label} returned a different series identity"
                             )
@@ -1837,6 +1872,18 @@ class MetadataService:
                         if cached_matches
                         else self._correlation_stub(manga, exact)
                     )
+                    if cached_matches:
+                        logger.info(
+                            "Metadata source %s failed (%s); using cached record",
+                            source.name,
+                            redact_secrets(str(exc)),
+                        )
+                    else:
+                        logger.warning(
+                            "Metadata source %s failed with no cached record: %s",
+                            source.name,
+                            redact_secrets(str(exc)),
+                        )
                     failure = _source_failure_status(exc, cached=bool(cached_matches))
                     if failure["state"] == "cached_error" and not cached_matches:
                         failure["state"] = "exact_error"
@@ -2051,6 +2098,12 @@ class MetadataService:
                 add_candidate(candidate)
         candidates = list(candidates_by_id.values())
         if not candidates:
+            logger.debug(
+                "%s: no search results for %s (queries failed: %d)",
+                source.name,
+                manga["id"],
+                len(query_failures),
+            )
             if not successful_queries and query_failures:
                 raise query_failures[0]
             return SourceMatchOutcome("no_match", None, 0.0, "no search results")
@@ -2160,6 +2213,15 @@ class MetadataService:
                 runner_confidence = None
                 margin = None
         if runner is not None and margin is not None and margin < AUTO_MATCH_MIN_MARGIN:
+            logger.info(
+                "Match ambiguous for %s on %s (margin %.3f, best %.3f vs runner %.3f): %s",
+                manga["id"],
+                source.name,
+                margin,
+                best.confidence,
+                runner_confidence,
+                best.reason,
+            )
             return SourceMatchOutcome(
                 "ambiguous",
                 None,
@@ -2187,6 +2249,12 @@ class MetadataService:
                 exact_matches=exact_primary_count,
             )
             if confirmed.confidence < AUTO_MATCH_THRESHOLD:
+                logger.warning(
+                    "Detail revalidation failed for %s on %s: %s",
+                    manga["id"],
+                    source.name,
+                    redact_secrets(confirmed.reason),
+                )
                 return SourceMatchOutcome(
                     "no_match",
                     None,
@@ -2214,6 +2282,12 @@ class MetadataService:
             manga, source.name, accepted_record, best
         )
         if collision_reason:
+            logger.warning(
+                "Identity collision for %s on %s: %s",
+                manga["id"],
+                source.name,
+                redact_secrets(collision_reason),
+            )
             return SourceMatchOutcome(
                 "no_match",
                 None,
@@ -4193,6 +4267,11 @@ class MetadataService:
             catalogue.get("books", {})
         )
         if missing_paths and not shared_catalogue and hasattr(self.komga, "scan"):
+            logger.debug(
+                "Komga missing %d books for series %s; triggering scan",
+                len(missing_paths),
+                manga_id,
+            )
             await self.komga.scan(relative_by_chapter.values())
             catalogue = await self.komga.catalogue_for_paths(
                 relative_by_chapter.values()
@@ -4284,6 +4363,12 @@ class MetadataService:
         if fully_synced:
             self.database.mark_series_metadata_synced(manga_id)
         elif errors:
+            logger.info(
+                "Komga sync for %s: %d book(s) failed: %s",
+                manga_id,
+                len(errors),
+                redact_secrets(errors[0]["error"]),
+            )
             self.database.record_series_sync_error(manga_id, errors[0]["error"])
         return {
             "synced": fully_synced,
