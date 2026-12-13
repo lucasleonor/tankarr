@@ -48,6 +48,28 @@ def test_cooldown_caps_and_success_resets_streak(tmp_path):
     assert database.record_source_circuit("a", error="TimeoutError") == 0
 
 
+def test_list_source_circuits_returns_every_recorded_deadline(tmp_path):
+    database = Database(tmp_path / "db.sqlite3")
+    database.initialize()
+    assert database.list_source_circuits() == []
+    deadline = database.record_source_circuit(
+        "mangabaka:api.mangabaka.org", error="HTTP 504"
+    )
+    assert deadline > datetime.now(UTC).timestamp()
+    assert database.list_source_circuits() == [
+        ("mangabaka:api.mangabaka.org", deadline)
+    ]
+    assert (
+        database.record_source_circuit(
+            "suwayomi:api.other.example", error="TimeoutError"
+        )
+        == 0
+    )
+    assert sorted(database.list_source_circuits()) == sorted(
+        [("mangabaka:api.mangabaka.org", deadline), ("suwayomi:api.other.example", 0.0)]
+    )
+
+
 def test_an_overload_waits_longer_than_a_timeout_and_the_backoff_text_does_not_retrigger():
     assert circuit_delay_seconds(1, "TimeoutError") == 0
     assert circuit_delay_seconds(2, "TimeoutError") == 30

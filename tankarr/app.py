@@ -96,7 +96,7 @@ from tankarr.metadata import build_metadata_sources
 from tankarr.metadata.service import MAX_ARTWORK_BYTES, MetadataService
 from tankarr.metadata_audit import library_metadata_findings
 from tankarr.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
-from tankarr.metrics import database_samples, render_metrics
+from tankarr.metrics import EXTERNAL_REQUESTS, database_samples, render_metrics
 from tankarr.models import (
     AddMangaRequest,
     AddManualMangaRequest,
@@ -6408,15 +6408,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
 
     def collect_metrics() -> str:
+        now = datetime.now(UTC).timestamp()
         with database.connect() as connection:
             counts = database_samples(connection)
+        circuits = [
+            (
+                source_key.partition(":")[2] or source_key,
+                1 if next_retry_at > now else 0,
+            )
+            for source_key, next_retry_at in database.list_source_circuits()
+        ]
         return render_metrics(
             counts=counts,
             tasks=tasks.snapshot(),
             volumes={"data": settings.data_dir, "library": settings.library_dir},
             started_at=started_at,
             update=updates.status(),
-            now=datetime.now(UTC).timestamp(),
+            now=now,
+            external_requests=dict(EXTERNAL_REQUESTS),
+            circuit_open=circuits,
         )
 
     @app.get("/metrics", include_in_schema=False)

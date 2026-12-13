@@ -7,11 +7,26 @@ import pytest
 import respx
 from httpx import Response
 
+import tankarr.metrics
 from tankarr.providers.base import (
     ProviderHTTP,
     ProviderUnavailableError,
     RateLimiter,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_external_request_registry():
+    # The external-request registry is module-level process state; keep every
+    # test independent of the others. Until Phase 1 lands there is no
+    # registry attribute yet, so existing tests are unaffected.
+    registry = getattr(tankarr.metrics, "EXTERNAL_REQUESTS", None)
+    if isinstance(registry, dict):
+        registry.clear()
+    yield
+    if isinstance(registry, dict):
+        registry.clear()
+
 
 SEARCH_HTML = """
 <div>
@@ -132,3 +147,129 @@ async def test_provider_http_retries_timeouts_by_default():
     finally:
         await client.aclose()
     assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_counts_every_http_attempt_with_its_status():
+    from tankarr.metrics import EXTERNAL_REQUESTS
+
+    route = respx.get("https://api.example.com/v1/series/12345")
+    route.side_effect = [Response(504), Response(200, json={"ok": True})]
+    client = ProviderHTTP(requests_per_second=1000, backoff_base_seconds=0.01)
+    try:
+        response = await client.request(
+            "GET", "https://api.example.com/v1/series/12345"
+        )
+    finally:
+        await client.aclose()
+    assert response.status_code == 200
+    assert route.call_count == 2
+    assert EXTERNAL_REQUESTS == {
+        ("api.example.com", "504", "/v1/series/{id}"): 1,
+        ("api.example.com", "200", "/v1/series/{id}"): 1,
+    }
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_counts_each_attempt_when_retries_are_exhausted():
+    from tankarr.metrics import EXTERNAL_REQUESTS
+
+    respx.get("https://api.example.com/data").mock(return_value=Response(504))
+    client = ProviderHTTP(
+        requests_per_second=1000, max_attempts=2, backoff_base_seconds=0.01
+    )
+    try:
+        with pytest.raises(ProviderUnavailableError):
+            await client.get_json("https://api.example.com/data")
+    finally:
+        await client.aclose()
+    assert EXTERNAL_REQUESTS == {("api.example.com", "504", "/data"): 2}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_templates_id_segments_and_never_records_the_query():
+    from tankarr.metrics import EXTERNAL_REQUESTS, external_request_resource
+
+    # Templating contract of the resource label: numeric and base-36 slug id
+    # segments collapse to {id}, plain words and the version segment stay,
+    # and the query string never enters the value.
+    assert (
+        external_request_resource("https://api.mangabaka.org/v1/series/12345")
+        == "/v1/series/{id}"
+    )
+    assert (
+        external_request_resource("https://api.mangabaka.org/v1/series/ab12cd")
+        == "/v1/series/{id}"
+    )
+    assert (
+        external_request_resource("https://api.mangabaka.org/v1/series/search?q=naruto")
+        == "/v1/series/search"
+    )
+    assert (
+        external_request_resource("https://api.example.com/data?page=2&token=abc")
+        == "/data"
+    )
+    assert external_request_resource("https://api.example.com") == "/"
+
+    # End to end: two different id spellings group into one registry entry.
+    respx.get("https://api.mangabaka.org/v1/series/12345").mock(
+        return_value=Response(200, json={})
+    )
+    respx.get("https://api.mangabaka.org/v1/series/ab12cd").mock(
+        return_value=Response(200, json={})
+    )
+    client = ProviderHTTP(requests_per_second=1000, backoff_base_seconds=0.01)
+    try:
+        await client.get_json(
+            "https://api.mangabaka.org/v1/series/12345",
+            params={"q": "secret-search-term"},
+        )
+        await client.get_json(
+            "https://api.mangabaka.org/v1/series/ab12cd",
+            params={"q": "secret-search-term"},
+        )
+    finally:
+        await client.aclose()
+    assert EXTERNAL_REQUESTS == {("api.mangabaka.org", "200", "/v1/series/{id}"): 2}
+    assert all("secret-search-term" not in str(key) for key in EXTERNAL_REQUESTS)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_records_transport_errors_as_transport_error():
+    from tankarr.metrics import EXTERNAL_REQUESTS
+
+    route = respx.get("https://api.example.com/data")
+    route.side_effect = httpx.ConnectError("connection refused")
+    client = ProviderHTTP(
+        requests_per_second=1000, max_attempts=1, backoff_base_seconds=0.01
+    )
+    try:
+        with pytest.raises(ProviderUnavailableError):
+            await client.get_json("https://api.example.com/data")
+    finally:
+        await client.aclose()
+    assert route.call_count == 1
+    assert EXTERNAL_REQUESTS == {("api.example.com", "transport_error", "/data"): 1}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_records_timeouts_as_timeout():
+    from tankarr.metrics import EXTERNAL_REQUESTS
+
+    route = respx.get("https://api.example.com/slow")
+    route.side_effect = httpx.ReadTimeout("slow")
+    client = ProviderHTTP(requests_per_second=1000, backoff_base_seconds=0.01)
+    try:
+        with pytest.raises(ProviderUnavailableError):
+            await client.request(
+                "GET", "https://api.example.com/slow", retry_timeouts=False
+            )
+    finally:
+        await client.aclose()
+    assert route.call_count == 1
+    assert EXTERNAL_REQUESTS == {("api.example.com", "timeout", "/slow"): 1}
