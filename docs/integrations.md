@@ -537,6 +537,19 @@ Behind a URL base the path is `/<base>/metrics`. A scrape reads a few SQL
 aggregates and the state the background loops already keep; it never renders
 a page, so it costs milliseconds.
 
+Outbound HTTP volume is counted per attempt as well:
+`tankarr_external_requests_total{host,status,resource}` is a counter of
+non-download HTTP requests made through the shared provider client — `status`
+is the HTTP status code or `transport_error`/`timeout`, and `resource` is the
+URL path with id segments templated as `{id}` (so query strings never appear);
+file downloads are not included. `tankarr_external_request_circuit_open{host}`
+is a gauge that is 1 while a host's circuit is open. For example, the request
+rate against the MangaBaka catalogue:
+
+```promql
+rate(tankarr_external_requests_total{host="api.mangabaka.org"}[1m])
+```
+
 ## Metadata catalogues
 
 Tankarr identifies works through public catalogues that need no account and no
