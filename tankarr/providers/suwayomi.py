@@ -27,6 +27,7 @@ from tankarr.providers.base import (
     ProviderUnavailableError,
     SearchDiagnostic,
 )
+from tankarr.redaction import redact_secrets
 from tankarr.source_circuit import circuit_delay_seconds, http_overload
 from tankarr.source_numbering import renumber_from_titles
 from tankarr.unit_strategy import whole_book_number
@@ -288,6 +289,10 @@ class SuwayomiProvider(Provider):
                     raise
                 response = exc.response
             if response.status_code not in {302, 303}:
+                logger.warning(
+                    "Suwayomi login rejected the configured credentials (HTTP %s)",
+                    response.status_code,
+                )
                 raise ProviderRequestError(
                     "Suwayomi rejected the configured username or password"
                 )
@@ -408,6 +413,10 @@ class SuwayomiProvider(Provider):
                 # The extension behind this mapping was uninstalled: the
                 # mapping cannot be refreshed and is dropped, exactly like one
                 # that points into a Suwayomi database that no longer exists.
+                logger.warning(
+                    "Suwayomi source mapping is stale (extension uninstalled): %s",
+                    redact_secrets(messages),
+                )
                 raise StaleSuwayomiIdentity(
                     f"Suwayomi no longer has this source: {messages}"
                 )
@@ -418,9 +427,17 @@ class SuwayomiProvider(Provider):
                 # A remote throttle says nothing about the chapter's validity.
                 # Let the durable retry and source circuit cool the provider
                 # down without permanently blocking this release.
+                logger.info(
+                    "Suwayomi source rate limited; pausing it: %s",
+                    redact_secrets(messages),
+                )
                 raise ProviderUnavailableError(
                     f"Suwayomi source is rate limited: {messages}"
                 )
+            logger.warning(
+                "Suwayomi GraphQL request failed: %s",
+                redact_secrets(messages or "missing data"),
+            )
             raise ProviderRequestError(
                 f"Suwayomi GraphQL request failed: {messages or 'missing data'}"
             )
@@ -552,6 +569,10 @@ class SuwayomiProvider(Provider):
 
         async def search_source(source: dict[str, Any]) -> list[dict[str, Any]]:
             if self._source_paused(source):
+                logger.debug(
+                    "Skipping paused Suwayomi source %s (cooldown)",
+                    source.get("id"),
+                )
                 raise ProviderRequestError(BACKOFF_MESSAGE)
             try:
                 async with semaphore:
@@ -598,10 +619,26 @@ class SuwayomiProvider(Provider):
                 errors.append((source, outcome))
             else:
                 source_results.append(outcome)
+        if errors and source_results:
+            partial = "; ".join(
+                f"{source.get('displayName') or source.get('name') or source['id']}: {error}"
+                for source, error in errors
+            )
+            logger.debug(
+                "Some Suwayomi source searches failed for %s: %s",
+                query,
+                redact_secrets(partial),
+            )
         if not source_results and errors and len(errors) == len(outcomes):
             source, error = errors[0]
             source_name = str(
                 source.get("displayName") or source.get("name") or source["id"]
+            )
+            logger.warning(
+                "Every Suwayomi source search failed for %s: %s: %s",
+                query,
+                source_name,
+                redact_secrets(f"{type(error).__name__}: {error}"),
             )
             raise ProviderRequestError(
                 f"Every Suwayomi source search failed; {source_name}: {error}"
@@ -661,9 +698,15 @@ class SuwayomiProvider(Provider):
             return
         key = str(source_id)
         failures = self._overload_failures.get(key, 0) + 1
+        delay = circuit_delay_seconds(failures, message)
         self._overload_failures[key] = failures
-        self._overload_until[key] = time.monotonic() + circuit_delay_seconds(
-            failures, message
+        self._overload_until[key] = time.monotonic() + delay
+        logger.info(
+            "Suwayomi source %s entering overload cooldown (%.0fs, %s failures): %s",
+            key,
+            delay,
+            failures,
+            redact_secrets(message),
         )
 
     def _clear_overload(self, source_id: object) -> None:
@@ -809,6 +852,7 @@ class SuwayomiProvider(Provider):
         payload = data.get("fetchChapterPages") or {}
         page_urls = list(payload.get("pages") or [])
         if not page_urls:
+            logger.warning("Suwayomi returned no pages for chapter %s", chapter_id)
             raise ProviderRequestError(
                 f"Suwayomi returned no pages for chapter {chapter_id}"
             )
@@ -854,6 +898,11 @@ class SuwayomiProvider(Provider):
                         break
                     except (UnidentifiedImageError, OSError, ValueError) as exc:
                         if attempt == 2:
+                            logger.warning(
+                                "Page %s of chapter %s is not a valid image after 3 attempts",
+                                index + 1,
+                                chapter_id,
+                            )
                             raise ProviderRequestError(
                                 f"Page {index + 1} is not a valid image after 3 attempts"
                             ) from exc
@@ -866,6 +915,12 @@ class SuwayomiProvider(Provider):
                     # release. A request only becomes unavailable here after
                     # its transport retries or a retryable status, so the job
                     # is paused and retried rather than failed for good.
+                    logger.info(
+                        "Page %s of chapter %s failed transiently (HTTP %s); job will be retried",
+                        index + 1,
+                        chapter_id,
+                        status_code,
+                    )
                     raise ProviderRequestError(
                         f"Suwayomi source failed while fetching page {index + 1}",
                         status_code=status_code,
@@ -1043,6 +1098,10 @@ class SuwayomiProvider(Provider):
         if match is None:
             raise ValueError(f"Invalid Suwayomi {kind} id: {raw}")
         if self.instance_token and match.group(1) != self.instance_token:
+            logger.warning(
+                "Suwayomi id %s belongs to a previous instance; stale identity",
+                raw,
+            )
             raise StaleSuwayomiIdentity(
                 f"Suwayomi {kind} id {raw} belongs to a previous Suwayomi instance"
             )
@@ -1071,6 +1130,10 @@ class SuwayomiProvider(Provider):
             or actual.username is not None
             or actual.password is not None
         ):
+            logger.warning(
+                "Suwayomi returned a page/cover URL outside its origin; refusing: %s",
+                redact_secrets(raw),
+            )
             raise ProviderRequestError(
                 "Suwayomi returned a page or cover URL outside its authenticated origin"
             )

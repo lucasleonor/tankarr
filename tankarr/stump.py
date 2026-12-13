@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,8 @@ import httpx
 
 from tankarr.config import Settings
 from tankarr.http import async_client
+
+logger = logging.getLogger(__name__)
 
 SCAN_JOB_NAMES = {"library_scan", "LibraryScanJob"}
 SERIES_SCAN_JOB_NAMES = {"series_scan", "SeriesScanJob"}
@@ -89,6 +92,7 @@ class StumpLibraryClient:
         response.raise_for_status()
         token = str((response.json() or {}).get("accessToken") or "")
         if not token:
+            logger.warning("Stump login failed (no token)")
             raise ValueError("Stump did not return an access token")
         self._token = token
         self._token_acquired_at = monotonic()
@@ -119,6 +123,7 @@ class StumpLibraryClient:
                     str(payload["errors"][0].get("message") or "GraphQL error")
                 )
             return payload.get("data") or {}
+        logger.warning("Stump rejected the access token after re-login")
         raise ValueError("Stump rejected the access token")  # pragma: no cover
 
     # -- queries ----------------------------------------------------------
@@ -137,6 +142,10 @@ class StumpLibraryClient:
                 "name": node.get("name"),
                 "root": str(node.get("path") or wanted).rstrip("/"),
             }
+        logger.warning(
+            "Stump has no library at %s (or it is ambiguous)",
+            wanted,
+        )
         raise ValueError(
             f"Stump has no library at {wanted}; set Settings → Reader → Library path"
         )
@@ -528,6 +537,10 @@ class StumpLibraryClient:
                         job = latest
                         scan_deferred = True
                         retry_in_seconds = max(1, round(retry_in))
+                        logger.debug(
+                            "Stump scan deferred (quiet period): retry in %ss",
+                            retry_in_seconds,
+                        )
                     else:
                         job_id = await self._start_scan(client, library["id"])
                         job = await self._job(client, job_id)
@@ -549,6 +562,11 @@ class StumpLibraryClient:
                 report["scan_deferred"] = scan_deferred
                 report["retry_in_seconds"] = retry_in_seconds
                 if status in {"FAILED", "CANCELLED"}:
+                    logger.warning(
+                        "Stump scan job %s ended with status %s",
+                        job.get("id"),
+                        status,
+                    )
                     report["error"] = f"Stump scan ended with status {status}"
                     report["ready"] = False
                 return report
@@ -859,6 +877,9 @@ class StumpLibraryClient:
             if await asyncio.to_thread(
                 lambda: any(not path_exists(path) for path in expected)
             ):
+                logger.warning(
+                    "Stump purge aborted: a tracked file is not on disk; library may be unmounted"
+                )
                 return {
                     "configured": True,
                     "purged": False,
@@ -912,6 +933,7 @@ class StumpLibraryClient:
                         job = await self._wait_for_job(client, job_id, deadline)
                         status = str(job.get("status") or "")
                         if status in ACTIVE_JOB_STATUSES:
+                            logger.info("Stump cleanup deferred: scan still running")
                             return {
                                 "configured": True,
                                 "triggered": True,
@@ -924,6 +946,7 @@ class StumpLibraryClient:
                                 "reason": "Stump scan is still running; cleanup deferred",
                             }
                         if status in {"FAILED", "CANCELLED"}:
+                            logger.info("Stump cleanup deferred: scan ended %s", status)
                             return {
                                 "configured": True,
                                 "triggered": True,

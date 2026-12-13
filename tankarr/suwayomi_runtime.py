@@ -47,6 +47,7 @@ import httpx
 
 from tankarr.archive import fsync_directory, publish_without_overwrite
 from tankarr.http import async_client
+from tankarr.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -684,6 +685,10 @@ class SuwayomiRuntime:
             if current and current.get("pending_update", {}).get("attempted"):
                 if self.running:
                     await self.stop()
+                logger.info(
+                    "Rolling back a pending Suwayomi update before installing %s",
+                    assets.tag,
+                )
                 await asyncio.to_thread(self._rollback_update, current)
                 current = self.installed()
             keeps_newer = bool(
@@ -705,6 +710,10 @@ class SuwayomiRuntime:
             digests = parse_checksums(checksum_response.text)
             expected = digests.get(assets.jar_name)
             if not expected:
+                logger.warning(
+                    "Refusing to install Suwayomi %s: published checksum not listed",
+                    assets.jar_name,
+                )
                 raise SuwayomiRuntimeError(
                     f"{CHECKSUM_ASSET} does not list {assets.jar_name}"
                 )
@@ -715,6 +724,10 @@ class SuwayomiRuntime:
             ):
                 # Two independent statements about the same file disagree:
                 # the release was republished or tampered with. Install nothing.
+                logger.warning(
+                    "Refusing to install Suwayomi %s: published checksum does not match pinned digest",
+                    assets.jar_name,
+                )
                 raise SuwayomiRuntimeError(
                     f"The published checksum of {assets.jar_name} does not match "
                     "the digest pinned in Tankarr; refusing to install it"
@@ -739,6 +752,10 @@ class SuwayomiRuntime:
                         )
             if digest.hexdigest() != expected:
                 temporary.unlink(missing_ok=True)
+                logger.warning(
+                    "Refusing to install Suwayomi %s: download hash mismatch",
+                    assets.jar_name,
+                )
                 raise SuwayomiRuntimeError(
                     f"SHA-256 mismatch for {assets.jar_name}; download discarded"
                 )
@@ -821,8 +838,10 @@ class SuwayomiRuntime:
 
     def _snapshot_home(self, destination: Path) -> None:
         if self.home.is_symlink():
+            logger.warning("Refusing Suwayomi update: symlinked engine home")
             raise SuwayomiRuntimeError("Refusing to update a symlinked engine home")
         if any(path.is_symlink() for path in self.home.rglob("*")):
+            logger.warning("Refusing Suwayomi update: symlinked engine home")
             raise SuwayomiRuntimeError(
                 "Engine home contains linked data; a complete rollback snapshot cannot be guaranteed"
             )
@@ -835,7 +854,12 @@ class SuwayomiRuntime:
             if self.home.exists()
             else 0
         )
-        if shutil.disk_usage(self.root).free < size + 64 * 1024**2:
+        free = shutil.disk_usage(self.root).free
+        if free < size + 64 * 1024**2:
+            logger.warning(
+                "Refusing Suwayomi update: insufficient space for rollback snapshot (%s bytes free)",
+                free,
+            )
             raise SuwayomiRuntimeError(
                 "Insufficient space for engine rollback snapshot"
             )
@@ -910,6 +934,11 @@ class SuwayomiRuntime:
             stable["health_verified"] = True
             self._write_state(stable)
         except (Exception, asyncio.CancelledError) as exc:
+            logger.warning(
+                "Suwayomi update to %s failed health verification; rolling back (%s)",
+                state.get("tag"),
+                redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+            )
             await self.stop()
             await asyncio.to_thread(self._rollback_update, state)
             if state["pending_update"].get("was_running") and self.installed():
@@ -1192,6 +1221,10 @@ class SuwayomiRuntime:
         try:
             if not self.running:
                 if not start or (automatic and self._within_minimum_off()):
+                    logger.debug(
+                        "Suwayomi operation deferred: %s",
+                        "server stopped" if not start else "within minimum off time",
+                    )
                     raise SuwayomiDeferred(
                         "Suwayomi is stopped"
                         if not start
@@ -1230,6 +1263,10 @@ class SuwayomiRuntime:
                 if gap is not None and gap <= limit + IDLE_GAP_GRACE_SECONDS:
                     return False
             await self.stop()
+            logger.info(
+                "Managed Suwayomi stopped after %s min idle",
+                self.idle_shutdown_minutes,
+            )
             return True
 
     async def idle_loop(self) -> None:
@@ -1313,8 +1350,13 @@ class SuwayomiRuntime:
         """
 
         if refresh:
-            with contextlib.suppress(SuwayomiRuntimeError, httpx.HTTPError):
+            try:
                 await self.graphql(FETCH_EXTENSIONS, {"input": {}}, timeout=120.0)
+            except (SuwayomiRuntimeError, httpx.HTTPError) as exc:
+                logger.debug(
+                    "Suwayomi extension store refresh failed (continuing with cached list): %s",
+                    redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                )
         data = await self.graphql(LIST_EXTENSIONS, {}, timeout=60.0)
         wanted = {code.casefold() for code in languages or ()}
         result: list[dict[str, Any]] = []
