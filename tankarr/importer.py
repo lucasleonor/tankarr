@@ -40,6 +40,7 @@ from tankarr.language_audit import (
     corroborate_release_language,
 )
 from tankarr.page_order import restore_cover_first
+from tankarr.redaction import redact_secrets
 from tankarr.service import (
     LOCAL_CONTENT_FINGERPRINT_VERSION,
     ExternalImportConflict,
@@ -470,6 +471,7 @@ class LibraryImporter:
         root = self.settings.staging_dir.resolve()
         if not root.is_dir():
             return
+        purged = 0
         for candidate in root.iterdir():
             if (
                 candidate.is_symlink()
@@ -495,6 +497,11 @@ class LibraryImporter:
                 # A read-only or concurrently removed workspace is harmless;
                 # the fresh import still uses a unique directory.
                 continue
+            purged += 1
+        if purged:
+            logger.info(
+                "Purged %s stale import workspace(s) from an interrupted run", purged
+            )
 
     def _load_operation(self) -> dict[str, Any] | None:
         path = self.settings.import_operation_path
@@ -503,7 +510,11 @@ class LibraryImporter:
             payload = json.loads(raw)
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Discarding unreadable import-operation.json: %s",
+                redact_secrets(str(exc)),
+            )
             return None
         if (
             not isinstance(payload, dict)
@@ -575,7 +586,17 @@ class LibraryImporter:
             or self.state.get("finished")
             or (self._task is not None and not self._task.done())
         ):
+            logger.debug(
+                "resume_pending: no resumable operation (finished=%s running=%s)",
+                bool(self.state.get("finished")),
+                bool(self._task is not None and not self._task.done()),
+            )
             return False
+        logger.info(
+            "Resuming interrupted import (%s/%s items done)",
+            self.state.get("done", 0),
+            self.state.get("total", 0),
+        )
         self.state.update(
             {"running": True, "resumable": False, "current": "Resuming import"}
         )
@@ -673,15 +694,42 @@ class LibraryImporter:
         *,
         content_length: int | None = None,
     ) -> dict[str, Any]:
-        _root, destination = self._upload_destination(upload_id, relative)
+        try:
+            _root, destination = self._upload_destination(upload_id, relative)
+        except (FileNotFoundError, ValueError) as exc:
+            logger.warning(
+                "Upload refused for %s/%s: %s",
+                upload_id,
+                redact_secrets(relative),
+                redact_secrets(str(exc)),
+            )
+            raise
         if content_length is not None and content_length > MAX_UPLOAD_FILE_BYTES:
+            logger.warning(
+                "Upload refused for %s/%s: %s",
+                upload_id,
+                redact_secrets(relative),
+                "import file exceeds the 16 GiB safety limit",
+            )
             raise ValueError("Import file exceeds the 16 GiB safety limit")
         if content_length is not None and (
             content_length + UPLOAD_DISK_RESERVE_BYTES
             > shutil.disk_usage(destination.parent).free
         ):
+            logger.warning(
+                "Upload refused for %s/%s: %s",
+                upload_id,
+                redact_secrets(relative),
+                "not enough free disk space for this import file",
+            )
             raise ValueError("Not enough free space for this import file")
         if destination.exists():
+            logger.warning(
+                "Upload refused for %s/%s: %s",
+                upload_id,
+                redact_secrets(relative),
+                f"a file named {redact_secrets(relative)} is already selected",
+            )
             raise FileExistsError(f"A file named {relative} is already selected")
         temporary = destination.with_name(
             f".{destination.name}.{secrets.token_hex(6)}.part"
@@ -695,6 +743,12 @@ class LibraryImporter:
                         continue
                     written += len(chunk)
                     if written > MAX_UPLOAD_FILE_BYTES:
+                        logger.warning(
+                            "Upload refused for %s/%s: %s",
+                            upload_id,
+                            redact_secrets(relative),
+                            "import file exceeds the 16 GiB safety limit",
+                        )
                         raise ValueError("Import file exceeds the 16 GiB safety limit")
                     buffer.extend(chunk)
                     if len(buffer) >= UPLOAD_WRITE_BUFFER_BYTES:
@@ -771,6 +825,11 @@ class LibraryImporter:
                         "path": str(child.relative_to(root)),
                         "reason": "Symlinks are not imported",
                     }
+                )
+                logger.debug(
+                    "Skipped %s: %s",
+                    redact_secrets(str(child.relative_to(root))),
+                    "Symlinks are not imported",
                 )
                 continue
             relative = str(child.relative_to(root))
@@ -974,14 +1033,34 @@ class LibraryImporter:
 
     def start(self, groups: list[dict[str, Any]], language: str) -> dict[str, Any]:
         if self._task is not None and not self._task.done():
+            logger.warning("Import request refused: an import is already running")
             raise RuntimeError("An import is already running")
         if any(not group.get("upload_id") for group in groups) and self.root is None:
+            logger.warning(
+                "Import request refused: no import directory is configured or mounted"
+            )
             raise FileNotFoundError("No import directory is configured or mounted")
         for group in groups:
             if upload_id := group.get("upload_id"):
-                self._upload_root(str(upload_id))
+                try:
+                    self._upload_root(str(upload_id))
+                except FileNotFoundError as exc:
+                    logger.warning(
+                        "Import request refused: unknown upload %s (%s)",
+                        upload_id,
+                        redact_secrets(str(exc)),
+                    )
+                    raise
             if target_manga_id := group.get("target_manga_id"):
-                self.database.get_manga(str(target_manga_id))
+                try:
+                    self.database.get_manga(str(target_manga_id))
+                except KeyError as exc:
+                    logger.warning(
+                        "Import request refused: unknown series %s (%s)",
+                        target_manga_id,
+                        redact_secrets(str(exc)),
+                    )
+                    raise
         self.state = {
             "running": True,
             "total": sum(len(group["items"]) for group in groups),
@@ -1009,6 +1088,12 @@ class LibraryImporter:
         return self.state
 
     async def _run(self, groups: list[dict[str, Any]], language: str) -> None:
+        logger.info(
+            "Import started: %s group(s), %s item(s), language=%s",
+            len(groups),
+            sum(len(group.get("items") or []) for group in groups),
+            language,
+        )
         try:
             completed_groups = set(self.state.get("completed_groups") or [])
             for group in groups:
@@ -1029,6 +1114,11 @@ class LibraryImporter:
                     await self._import_group(root, group, language)
                     self.state["series"] += 1
                 except Exception as exc:  # noqa: BLE001 - one series must not stop the run
+                    logger.warning(
+                        "Import group %s failed: %s",
+                        redact_secrets(str(group.get("title", "?"))),
+                        redact_secrets(str(exc)),
+                    )
                     self.state["errors"].append(
                         {"group": group.get("title", "?"), "error": str(exc)}
                     )
@@ -1046,11 +1136,25 @@ class LibraryImporter:
                 )
             self.state["finished"] = True
             self.state["resumable"] = False
-        except asyncio.CancelledError:
+            logger.info(
+                "Import finished: imported=%s reused=%s errors=%s",
+                self.state.get("imported", 0),
+                self.state.get("reused", 0),
+                len(self.state.get("errors") or []),
+            )
+        except asyncio.CancelledError as exc:
+            logger.warning(
+                "Import interrupted; marked resumable: %s",
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
             self.state["finished"] = False
             self.state["resumable"] = True
             raise
         except Exception as exc:  # noqa: BLE001 - persist a resumable operation
+            logger.warning(
+                "Import interrupted; marked resumable: %s",
+                redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
             self.state["errors"].append(
                 {
                     "group": "Import finalization",
@@ -1135,6 +1239,12 @@ class LibraryImporter:
             title = str(manga["title"])
             expected_language = str(manga.get("preferred_language") or "").strip()
             if expected_language and group_language != expected_language:
+                logger.debug(
+                    "Import of %s skipped: language mismatch (import=%s series=%s)",
+                    redact_secrets(str(manga.get("title") or target_manga_id)),
+                    group_language,
+                    expected_language,
+                )
                 raise ValueError(
                     "Import language differs from the selected series language profile"
                 )
@@ -1189,6 +1299,11 @@ class LibraryImporter:
         for item in items:
             relative_path = str(item["path"])
             if relative_path in seen_paths:
+                logger.debug(
+                    "Import item %s of %s skipped: duplicate path",
+                    redact_secrets(relative_path),
+                    redact_secrets(title),
+                )
                 raise ValueError(f"Import group repeats the same path: {relative_path}")
             seen_paths.add(relative_path)
             release_identity = local_release_identity(
@@ -1196,6 +1311,12 @@ class LibraryImporter:
             )
             duplicate = seen_releases.get(release_identity)
             if duplicate is not None:
+                logger.debug(
+                    "Import item %s of %s skipped: duplicate release identity with %s",
+                    redact_secrets(relative_path),
+                    redact_secrets(title),
+                    redact_secrets(duplicate),
+                )
                 raise ValueError(
                     "Import group contains two files for the same language/volume/"
                     f"chapter: {duplicate} and {relative_path}"
@@ -1311,6 +1432,12 @@ class LibraryImporter:
                     )
                     unit_override_applied = True
             except Exception as exc:  # noqa: BLE001 - keep importing the rest
+                logger.warning(
+                    "Import item %s of %s failed: %s",
+                    redact_secrets(str(item["path"])),
+                    redact_secrets(title),
+                    redact_secrets(str(exc)),
+                )
                 self.state["errors"].append(
                     {"group": title, "path": str(item["path"]), "error": str(exc)}
                 )
@@ -1518,6 +1645,11 @@ class LibraryImporter:
         """Inspect only one qBittorrent-owned content path."""
 
         if not content.exists() or content.is_symlink():
+            logger.warning(
+                "Torrent content refused for job content %s: %s",
+                redact_secrets(str(content)),
+                "completed torrent content is unavailable",
+            )
             raise FileNotFoundError("Completed torrent content is unavailable")
         items: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
@@ -1529,6 +1661,11 @@ class LibraryImporter:
             suffix = content.suffix.casefold()
             relative = content.name
             if suffix not in ARCHIVE_SUFFIXES:
+                logger.warning(
+                    "Torrent content refused for job content %s: %s",
+                    redact_secrets(str(content)),
+                    "the completed torrent contains no supported comic archive",
+                )
                 raise TorrentImportAmbiguous(
                     "The completed torrent contains no supported comic archive"
                 )
@@ -1539,16 +1676,36 @@ class LibraryImporter:
             else:
                 images = _zip_image_count(content)
             if images <= 0:
+                logger.warning(
+                    "Torrent content refused for job content %s: %s",
+                    redact_secrets(str(content)),
+                    "the completed torrent archive contains no image pages",
+                )
                 raise TorrentImportAmbiguous(
                     "The completed torrent archive contains no image pages"
                 )
             items.append(self._archive_item(content, relative, images))
         else:
+            logger.warning(
+                "Torrent content refused for job content %s: %s",
+                redact_secrets(str(content)),
+                "torrent content is not a file or directory",
+            )
             raise TorrentImportAmbiguous("Torrent content is not a file or directory")
         if not items:
             detail = skipped[0]["reason"] if skipped else "No comic archives found"
+            logger.warning(
+                "Torrent content refused for job content %s: %s",
+                redact_secrets(str(content)),
+                redact_secrets(detail),
+            )
             raise TorrentImportAmbiguous(detail)
         if len(items) > 500:
+            logger.warning(
+                "Torrent content refused for job content %s: %s",
+                redact_secrets(str(content)),
+                "torrent contains more than 500 comic books",
+            )
             raise TorrentImportAmbiguous("Torrent contains more than 500 comic books")
         # Resolve only sibling files of the same series, using the same range
         # evidence as the library scan and the torrent contents preview.
@@ -1586,22 +1743,58 @@ class LibraryImporter:
         self.service.assert_mutations_allowed()
         root = self.root
         if root is None:
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "no import directory is configured or mounted",
+            )
             raise FileNotFoundError("No import directory is configured or mounted")
         unresolved = root / relative_path
         if unresolved.is_symlink():
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "symlinks are not accepted for manual imports",
+            )
             raise ValueError("Symlinks are not accepted for manual imports")
         source = self._confined_source(root, relative_path)
         if not source.is_file():
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "the manual import archive is unavailable",
+            )
             raise FileNotFoundError("The manual import archive is unavailable")
         if source.suffix.casefold() not in ARCHIVE_SUFFIXES:
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "the manual import source is not a supported archive",
+            )
             raise ValueError("The manual import source is not a supported archive")
 
         manga = self.database.get_manga(manga_id)
         if language != manga.get("preferred_language"):
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "language differs from the series language profile",
+            )
             raise ValueError(
                 "Manual import language differs from the series language profile"
             )
         if language != "en":
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "manual archive imports currently require an English series profile",
+            )
             raise ValueError(
                 "Manual archive imports currently require an English series profile"
             )
@@ -1613,9 +1806,21 @@ class LibraryImporter:
             or parsed_source.username is not None
             or parsed_source.password is not None
         ):
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                f"source URL is not a public HTTP(S) URL: {redact_secrets(source_url)}",
+            )
             raise ValueError("Manual import source URL must be a public HTTP(S) URL")
         normalized_source_name = " ".join(source_name.split()).strip()
         if not normalized_source_name:
+            logger.warning(
+                "Manual import refused for %s (%s): %s",
+                manga_id,
+                redact_secrets(relative_path),
+                "manual import source name is required",
+            )
             raise ValueError("Manual import source name is required")
 
         normalized_parts = sorted(parts, key=lambda item: int(item["page_start"]))
@@ -1624,11 +1829,23 @@ class LibraryImporter:
             start = int(part["page_start"])
             end = int(part["page_end"])
             if end < start:
+                logger.warning(
+                    "Manual import refused for %s (%s): %s",
+                    manga_id,
+                    redact_secrets(relative_path),
+                    "page_end cannot precede page_start",
+                )
                 raise ValueError("Manual import page_end cannot precede page_start")
             identity = local_release_identity(
                 language, part.get("volume"), part.get("chapter")
             )
             if identity in identities:
+                logger.warning(
+                    "Manual import refused for %s (%s): %s",
+                    manga_id,
+                    redact_secrets(relative_path),
+                    "more than one part maps to the same volume/chapter",
+                )
                 raise ValueError(
                     "Manual import maps more than one part to the same volume/chapter"
                 )
@@ -1644,6 +1861,12 @@ class LibraryImporter:
                 self._extract_pages, source, workspace_root / "source-pages"
             )
             if not pages:
+                logger.warning(
+                    "Manual import refused for %s (%s): %s",
+                    manga_id,
+                    redact_secrets(relative_path),
+                    "the manual import archive contains no image pages",
+                )
                 raise ValueError("The manual import archive contains no image pages")
 
             assigned: set[int] = set()
@@ -1651,12 +1874,26 @@ class LibraryImporter:
                 start = int(part["page_start"])
                 end = int(part["page_end"])
                 if end > len(pages):
+                    logger.warning(
+                        "Manual import refused for %s (%s): page range %s-%s exceeds the %s source pages",
+                        manga_id,
+                        redact_secrets(relative_path),
+                        start,
+                        end,
+                        len(pages),
+                    )
                     raise ValueError(
                         f"Manual import page range {start}-{end} exceeds the "
                         f"{len(pages)} source pages"
                     )
                 page_numbers = set(range(start, end + 1))
                 if assigned & page_numbers:
+                    logger.warning(
+                        "Manual import refused for %s (%s): %s",
+                        manga_id,
+                        redact_secrets(relative_path),
+                        "page ranges overlap",
+                    )
                     raise ValueError("Manual import page ranges overlap")
                 assigned.update(page_numbers)
             expected_pages = set(range(1, len(pages) + 1))
@@ -1665,6 +1902,12 @@ class LibraryImporter:
                 first = missing[0]
                 last = missing[-1]
                 gap = str(first) if first == last else f"{first}-{last}"
+                logger.warning(
+                    "Manual import refused for %s (%s): unmapped page range includes %s",
+                    manga_id,
+                    redact_secrets(relative_path),
+                    gap,
+                )
                 raise ValueError(
                     "Manual import mapping must account for every source page; "
                     f"unmapped page range includes {gap}"
@@ -1777,6 +2020,17 @@ class LibraryImporter:
                 or (needs_manual_review and not confirm_language)
             ):
                 evidence["verdict"] = "review"
+                bases = "; ".join(
+                    str(audit["confirmation_decision"].get("basis") or "unspecified")
+                    for audit in audits
+                    if audit["confirmation_decision"].get("verdict") == "refused"
+                )
+                logger.warning(
+                    "Manual import refused for %s (%s): language audit hard refusal (verdict=refused): %s",
+                    manga_id,
+                    redact_secrets(relative_path),
+                    redact_secrets(bases or "unspecified"),
+                )
                 raise LanguageReviewRequired(evidence)
             evidence["verdict"] = "confirmed"
 
@@ -2009,6 +2263,10 @@ class LibraryImporter:
         }
         if not items:
             if automatic_decision:
+                logger.warning(
+                    "Torrent import job %s: no useful numbered books remain after the automatic pack decision",
+                    job.get("id"),
+                )
                 raise TorrentImportAmbiguous(
                     "No useful numbered books remain after the automatic pack decision",
                     skip_decisions=skip_decisions,
@@ -2146,6 +2404,18 @@ class LibraryImporter:
                 )
             ):
                 language_evidence["verdict"] = "review"
+                refused_bases = "; ".join(
+                    str(decision.get("basis") or "unspecified")
+                    for audit in audits
+                    for decision in [audit.get("automatic_decision") or audit]
+                    if decision.get("verdict") == "refused"
+                )
+                if refused_bases:
+                    logger.warning(
+                        "Torrent import job %s refused by language audit (verdict=refused): %s",
+                        job.get("id"),
+                        redact_secrets(refused_bases),
+                    )
                 raise LanguageReviewRequired(language_evidence)
             language_evidence["verdict"] = "confirmed"
 
@@ -2186,10 +2456,27 @@ class LibraryImporter:
                 )
 
         if automatic_decision and not paths:
+            logger.warning(
+                "Torrent import job %s: no useful books remain after checking current library ownership",
+                job.get("id"),
+            )
             raise TorrentImportAmbiguous(
                 "No useful books remain after checking current library ownership",
                 skip_decisions=skip_decisions,
             )
+        reason_counts: dict[str, int] = {}
+        for decision in skip_decisions:
+            reason = str(decision.get("reason") or "unknown")
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        logger.info(
+            "Torrent import job %s: %s book(s) kept, skip decisions: %s",
+            job.get("id"),
+            len(paths),
+            ", ".join(
+                f"{reason}={count}" for reason, count in sorted(reason_counts.items())
+            )
+            or "none",
+        )
         alignment = await self.service.reconcile_komga_library()
         return {
             "books": len(paths),
