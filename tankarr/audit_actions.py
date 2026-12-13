@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from tankarr.database import ACTIVE_TORRENT_STATUSES, ActiveDownloadJobsError, Database
+from tankarr.redaction import redact_secrets
 from tankarr.series_audit import SeriesAudit, StaleAudit, _source
 from tankarr.service import (
     LibraryUnavailable,
@@ -239,6 +240,12 @@ class AuditActions:
             self.service._handle_deletion_database_exception(quarantine, exc)
             raise
         files = self.service._commit_file_quarantine(quarantine)
+        logger.info(
+            "Audit applied for %s: files_retired=%s source_removed=%s",
+            manga_id,
+            files.get("files_retired", 0),
+            source is not None,
+        )
         return {
             "manga_id": manga_id,
             **files,
@@ -291,16 +298,41 @@ def register_audit_routes(
     audit = SeriesAudit(database, service)
     actions = AuditActions(audit)
 
-    def error(exc):
+    def error(exc, manga_id: str = ""):
         if isinstance(exc, KeyError):
+            logger.info(
+                "Audit action rejected for %s: %s -> HTTP 404",
+                manga_id,
+                redact_secrets(str(exc))[:200],
+            )
             return HTTPException(404, "Series or file not found")
         if isinstance(exc, (StaleAudit, ActiveDownloadJobsError, UnsafeLibraryPath)):
+            logger.info(
+                "Audit action rejected for %s: %s -> HTTP 409",
+                manga_id,
+                redact_secrets(str(exc))[:200],
+            )
             return HTTPException(409, str(exc))
         if isinstance(exc, (LibraryUnavailable, RecoveryBlocked)):
+            logger.info(
+                "Audit action rejected for %s: %s -> HTTP 503",
+                manga_id,
+                redact_secrets(str(exc))[:200],
+            )
             return HTTPException(503, str(exc))
         if isinstance(exc, ValueError):
+            logger.info(
+                "Audit action rejected for %s: %s -> HTTP 400",
+                manga_id,
+                redact_secrets(str(exc))[:200],
+            )
             return HTTPException(400, str(exc))
         logger.exception("Series audit request failed")
+        logger.info(
+            "Audit action rejected for %s: %s -> HTTP 500",
+            manga_id,
+            f"{type(exc).__name__}: {redact_secrets(str(exc))[:200]}",
+        )
         return HTTPException(500, "The audit action could not be completed")
 
     @app.get("/api/manga/{manga_id}/audit")
@@ -314,7 +346,7 @@ def register_audit_routes(
             RecoveryBlocked,
             LibraryUnavailable,
         ) as exc:
-            raise error(exc) from exc
+            raise error(exc, manga_id) from exc
 
     @app.get("/api/manga/{manga_id}/audit/files/{release_id}/{edge}")
     async def audit_thumbnail(
@@ -341,7 +373,7 @@ def register_audit_routes(
             RecoveryBlocked,
             LibraryUnavailable,
         ) as exc:
-            raise error(exc) from exc
+            raise error(exc, manga_id) from exc
 
     async def change(manga_id, chapter_ids, source, revision, dry_run, confirmation):
         try:
@@ -357,7 +389,7 @@ def register_audit_routes(
                 confirmation_snapshot=confirmation,
             )
         except (KeyError, ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
-            raise error(exc) from exc
+            raise error(exc, manga_id) from exc
 
     @app.post("/api/manga/{manga_id}/audit/retire")
     async def retire(

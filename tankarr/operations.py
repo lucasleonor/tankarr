@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import platform
 import secrets
@@ -26,7 +27,10 @@ from tankarr.database import Database
 from tankarr.maintenance import MaintenanceWorker, guided_repair_report
 from tankarr.models import AddMangaRequest
 from tankarr.readers import _managed_library_books, effective_reader_kind
+from tankarr.redaction import redact_secrets
 from tankarr.settings_store import preview_settings
+
+logger = logging.getLogger(__name__)
 
 ACQUISITION_PREFERENCES = {
     "preferred_unit",
@@ -79,12 +83,15 @@ async def bounded_json(request: Request) -> dict[str, Any]:
     async for chunk in request.stream():
         payload.extend(chunk)
         if len(payload) > 2 * 1024 * 1024:
+            logger.info("Request rejected: 413 request exceeds the 2 MiB limit")
             raise HTTPException(413, "Request exceeds the 2 MiB limit")
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeError) as exc:
+        logger.info("Request rejected: 400 invalid JSON body")
         raise HTTPException(400, "Invalid JSON") from exc
     if not isinstance(result, dict):
+        logger.info("Request rejected: 400 body is not a JSON object")
         raise HTTPException(400, "Expected a JSON object")
     return result
 
@@ -430,6 +437,11 @@ def register_operations_routes(
                             settings_tab=tab,
                         )
                     except Exception as exc:  # noqa: BLE001 - each failed probe is independent
+                        logger.info(
+                            "Connection check %s failed: %s",
+                            name,
+                            redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                        )
                         return dict(
                             id=f"connection_{name}",
                             label=f"{name} connection",
@@ -545,6 +557,12 @@ def register_operations_routes(
                     errors.append(
                         f"{item.manga_id}: {type(exc).__name__}; check the series before retrying"
                     )
+        logger.info(
+            "List import: imported %s, skipped %s existing, errors: %s",
+            imported,
+            skipped,
+            len(errors),
+        )
         return {"imported": imported, "skipped": skipped, "errors": errors}
 
     @app.post("/api/acquisition/preview")
