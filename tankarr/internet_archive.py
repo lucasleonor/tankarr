@@ -32,6 +32,7 @@ from tankarr.http import async_client
 from tankarr.language_audit import automatic_english_decision
 from tankarr.languages import SUPPORTED_LANGUAGES
 from tankarr.providers.base import ProviderHTTP
+from tankarr.redaction import redact_secrets
 from tankarr.torrent_utils import release_match_score, release_number_hints
 
 logger = logging.getLogger(__name__)
@@ -226,11 +227,17 @@ def normalize_item_files(
         name = str(entry.get("name") or "").strip()
         fmt = str(entry.get("format") or "").strip()
         if not name or fmt not in BOOK_FORMATS:
+            logger.debug("IA file %s skipped: unsupported format %s", name, fmt)
             continue
         if str(entry.get("source") or "original").casefold() != "original":
-            continue  # the archive's own derivatives duplicate the upload
+            # the archive's own derivatives duplicate the upload
+            logger.debug("IA file %s skipped: derivative, not original", name)
+            continue
         size = _integer(entry.get("size"))
         if size < MIN_BOOK_BYTES or size > MAX_BOOK_BYTES:
+            logger.debug(
+                "IA file %s skipped: size %s outside limits", name, entry.get("size")
+            )
             continue
         source_language = (
             language
@@ -245,6 +252,10 @@ def normalize_item_files(
                 names=[item_title, name],
             )
             if language_claim.get("basis") == "filename_language":
+                logger.debug(
+                    "IA file %s skipped: filename language claim conflicts",
+                    name,
+                )
                 continue
         stem = Path(name).stem
         title = " ".join(stem.replace("_", " ").split())
@@ -392,9 +403,15 @@ class InternetArchiveClient:
                     "GET", f"{METADATA_URL}/{quote(identifier)}"
                 )
                 metadata = meta.json() or {}
+                declared_language = (metadata.get("metadata") or {}).get("language")
                 if language == "en" and not _archive_language_allows_english(
-                    (metadata.get("metadata") or {}).get("language")
+                    declared_language
                 ):
+                    logger.debug(
+                        "IA item %s skipped: declared language %s is not English",
+                        identifier,
+                        declared_language,
+                    )
                     continue
                 files = metadata.get("files") or []
             except Exception as exc:  # noqa: BLE001 - one item must not hide others
@@ -440,6 +457,11 @@ class InternetArchiveClient:
                     # Everything was already fetched; fall through to finish.
                     pass
                 elif response.status_code not in (200, 206):
+                    logger.warning(
+                        "archive.org answered HTTP %s for %s",
+                        response.status_code,
+                        redact_secrets(url),
+                    )
                     raise InternetArchiveError(
                         f"archive.org answered HTTP {response.status_code}"
                     )
@@ -465,6 +487,12 @@ class InternetArchiveClient:
                                 await progress(written, total)
         final_size = partial.stat().st_size
         if expected_size and final_size != expected_size:
+            logger.warning(
+                "IA download for %s: downloaded %s bytes, archive.org lists %s",
+                redact_secrets(url),
+                final_size,
+                expected_size,
+            )
             raise InternetArchiveError(
                 f"downloaded {final_size} bytes, archive.org lists {expected_size}"
             )

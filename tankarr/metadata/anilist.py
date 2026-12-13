@@ -9,6 +9,7 @@ remains available as a fallback for works MangaBaka does not know.
 from __future__ import annotations
 
 import html
+import logging
 import re
 from typing import Any
 
@@ -16,6 +17,9 @@ from tankarr import USER_AGENT
 from tankarr.config import Settings
 from tankarr.metadata.base import MetadataSource, clean_text, normalized_title
 from tankarr.providers.base import ProviderHTTP
+from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 MEDIA_FIELDS = """
 id
@@ -109,6 +113,7 @@ class AniListMetadataSource(MetadataSource):
         errors = payload.get("errors")
         if errors:
             message = clean_text((errors[0] or {}).get("message")) or "GraphQL error"
+            logger.warning("AniList GraphQL error: %s", redact_secrets(message))
             raise RuntimeError(f"AniList: {message}")
         return payload.get("data") or {}
 
@@ -127,6 +132,7 @@ class AniListMetadataSource(MetadataSource):
         data = await self._graphql(DETAIL_QUERY, {"id": int(external_id)})
         media = data.get("Media")
         if not media:
+            logger.warning("AniList manga %s not found", external_id)
             raise RuntimeError(f"AniList: manga {external_id} not found")
         return self._normalize(media)
 

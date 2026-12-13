@@ -24,6 +24,8 @@ from tankarr.auth import (
     too_many_attempts,
 )
 from tankarr.config import Settings
+from tankarr.redaction import redact_secrets
+from tankarr.url_base import route_path
 
 logger = logging.getLogger(__name__)
 FLOW_SECONDS = 600
@@ -77,6 +79,10 @@ def _reject_oidc(settings: Settings, message: str) -> None:
             "TANKARR_OIDC_DISABLE_LOCAL_LOGIN requires a valid OpenID Connect "
             f"configuration: {message}"
         )
+    logger.error(
+        "Refusing invalid OpenID Connect configuration at startup: %s",
+        redact_secrets(message),
+    )
     raise ValueError(message)
 
 
@@ -158,7 +164,11 @@ def register_oidc_routes(
     validate_oidc_settings(settings)
     if not settings.oidc_enabled:
 
-        async def disabled():
+        async def disabled(request: Request):
+            logger.debug(
+                "OIDC route hit while disabled: %s",
+                redact_secrets(route_path(request.scope)),
+            )
             raise HTTPException(404, "OpenID Connect is disabled")
 
         # Keep the frontend's SPA fallback from treating disabled API routes
@@ -195,6 +205,11 @@ def register_oidc_routes(
     async def oidc_login(request: Request):
         wait = authentication.throttle.retry_after(client_address(request.scope))
         if wait > 0:
+            logger.warning(
+                "OIDC login throttled for %s: retry_after=%ss",
+                client_address(request.scope),
+                wait,
+            )
             return too_many_attempts(wait)
         try:
             metadata = await client.load_server_metadata()
@@ -222,7 +237,12 @@ def register_oidc_routes(
         address = client_address(request.scope)
         wait = authentication.throttle.retry_after(address)
         if wait > 0:
+            logger.warning(
+                "OIDC callback throttled for %s: retry_after=%ss", address, wait
+            )
             return too_many_attempts(wait)
+        has_id_token = False
+        identity_was_allowed = False
         try:
             token = await client.authorize_access_token(
                 request,
@@ -232,6 +252,9 @@ def register_oidc_routes(
                 leeway=30,
             )
             claims = token.get("userinfo")
+            has_id_token = bool(token.get("id_token"))
+            if isinstance(claims, dict):
+                identity_was_allowed = identity_allowed(claims, settings)
             if (
                 not token.get("id_token")
                 or not isinstance(claims, dict)
@@ -243,12 +266,25 @@ def register_oidc_routes(
             request.session.clear()
             authentication.throttle.failed(address)
             logger.warning("OpenID Connect sign-in rejected (%s)", type(exc).__name__)
+            logger.warning(
+                "OpenID Connect sign-in rejected from %s: %s "
+                "(identity_allowed=%s, has_id_token=%s)",
+                address,
+                type(exc).__name__,
+                identity_was_allowed,
+                has_id_token,
+            )
             raise HTTPException(
                 401,
                 _with_local_login(settings, "OpenID Connect sign-in failed"),
             ) from None
         request.session.clear()
         authentication.throttle.succeeded(address)
+        logger.info(
+            "OpenID Connect sign-in succeeded for subject %s from %s; session created",
+            claims.get("sub"),
+            address,
+        )
         response = RedirectResponse(
             f"{settings.url_base}/",
             status_code=303,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -22,7 +23,10 @@ from tankarr.languages import (
     normalize_language_list,
     parse_language_list,
 )
+from tankarr.redaction import redact_secrets
 from tankarr.source_ranking import SourceRanking, normalize_source_list
+
+logger = logging.getLogger(__name__)
 
 
 def validate_extension_store_url(value: str | None) -> str:
@@ -910,11 +914,23 @@ def normalize_trusted_proxies(value: object) -> str:
 def get_settings() -> Settings:
     environment = Settings()
     restored = environment.data_dir / "restored-settings.json"
+    logger.debug(
+        "Loaded settings (restored-settings.json present=%s)", restored.exists()
+    )
     if not restored.exists():
         return environment
     if restored.is_symlink():
+        logger.error("Refusing symlinked restored settings file: %s", restored)
         raise ValueError("Restored settings must not be a symlink")
-    values = json.loads(restored.read_text(encoding="utf-8"))
+    try:
+        values = json.loads(restored.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        logger.error(
+            "Restored settings %s not valid JSON: %s",
+            restored,
+            redact_secrets(str(exc)),
+        )
+        raise
     # Explicit environment/CLI .env values retain their usual precedence;
     # missing configuration is reconstructed from the verified backup.
     values.update(

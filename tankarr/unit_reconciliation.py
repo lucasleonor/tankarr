@@ -16,6 +16,7 @@ extension exposed by the same provider. A source is never reclassified twice.
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from typing import Any
 from tankarr.release_kind import CHAPTER_MAX_PAGES
 from tankarr.series_form import _is_webtoon
 from tankarr.torrent_utils import release_number_hints
+
+logger = logging.getLogger(__name__)
 
 VOLUME_PAGE_THRESHOLD = 120
 CHAPTER_RATIO = 2.0
@@ -175,6 +178,12 @@ def volume_numbered_providers(
         )
         if median_pages is not None:
             evidence += f"; downloaded files hold ~{int(median_pages)} pages each"
+        logger.info(
+            "Source %s numbers volumes as chapters (%s); reclassifying %s releases",
+            source,
+            evidence,
+            len(items),
+        )
         verdicts.append(
             UnitVerdict(
                 provider=str(items[0].get("provider") or ""),

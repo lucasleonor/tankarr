@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 from collections.abc import Iterable
@@ -30,6 +31,8 @@ from tankarr.source_ranking import (
     official_hosts,
 )
 from tankarr.unit_strategy import strategy_record, strategy_unit_reason
+
+logger = logging.getLogger(__name__)
 
 _DOCUMENTED_EXTRAS = re.compile(
     r"\b(?:includes?|contains?)\s+"
@@ -205,7 +208,9 @@ def suspect_volume_reasons(
                 else VERIFIED_BOOK
             )
         if release.get("provider") == "translated":
-            suspects[volume] = verified.get(volume, MACHINE_TRANSLATION)
+            reason = verified.get(volume, MACHINE_TRANSLATION)
+            logger.debug("Volume %s marked suspect: %s", volume, reason)
+            suspects[volume] = reason
             continue
         proof = proven_assembly(release)
         if proof is not None:
@@ -214,19 +219,20 @@ def suspect_volume_reasons(
             ):
                 exact_assemblies.add(volume)
                 continue
-            suspects[volume] = (
-                "Saved book boundaries differ from the assembled chapters"
-            )
+            reason = "Saved book boundaries differ from the assembled chapters"
+            logger.debug("Volume %s marked suspect: %s", volume, reason)
+            suspects[volume] = reason
             continue
         try:
             pages = int(release.get("pages") or 0)
         except (TypeError, ValueError, OverflowError):
             pages = 0
         if pages > page_limit:
-            suspects[volume] = verified.get(
-                volume, f"{pages} pages: not verified as one book"
-            )
+            reason = verified.get(volume, f"{pages} pages: not verified as one book")
+            logger.debug("Volume %s marked suspect: %s", volume, reason)
+            suspects[volume] = reason
         elif str(release.get("provider") or "").casefold() == "manual":
+            logger.debug("Volume %s marked suspect: %s", volume, IMPORTED_BY_HAND)
             suspects.setdefault(volume, IMPORTED_BY_HAND)
     # Books of one edition are cut to a size: VIZ's Master Keaton runs 300-360
     # pages a book. A book far off that size (434 and 218 pages built by hand
@@ -273,11 +279,13 @@ def suspect_volume_reasons(
                 # A book a person proved is what it says, whatever its size:
                 # it still covers no chapter file, but it is not another
                 # edition and nothing asks for a replacement of it.
-                suspects[volume] = verified.get(
+                reason = verified.get(
                     volume,
                     f"{pages} pages against an edition of about {median}: "
                     "another edition or a wrong split",
                 )
+                logger.debug("Volume %s marked suspect: %s", volume, reason)
+                suspects[volume] = reason
     return suspects
 
 
@@ -1664,6 +1672,14 @@ def build_chapter_index(
         edition_frontier = _closed_volume_frontier(
             exact_map, expected_volume_total, covering_volumes
         )
+        if edition_frontier is None:
+            logger.debug(
+                "No closed volume frontier for %s (expected %s volumes, %s mapped, %s owned)",
+                manga.get("id"),
+                expected_volume_total,
+                len(exact_map),
+                len(covering_volumes),
+            )
         if edition_frontier is not None:
             outside_edition = _outside_edition_chapters(
                 all_releases,

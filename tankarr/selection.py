@@ -1,11 +1,14 @@
 """Explain actual acquisition decisions without changing their outcome."""
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
 from tankarr.database import Database
 from tankarr.source_circuit import source_gate_key
 from tankarr.source_ranking import group_phase, source_class
+
+logger = logging.getLogger(__name__)
 
 
 def explain_releases(
@@ -32,6 +35,12 @@ def explain_releases(
         reasons = list(rejections.get(key, []))
         if retry_at > now:
             reasons.append("Source temporarily unavailable; automatic retry scheduled")
+            logger.debug(
+                "Release %s of %s in source cooldown until %s",
+                key,
+                manga_id,
+                retry_at,
+            )
         chosen = key in selected
         if not chosen and not reasons:
             reasons.append(

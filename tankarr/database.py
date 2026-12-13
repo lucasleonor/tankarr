@@ -36,6 +36,7 @@ from tankarr.library_snapshot import (
     install_revision_triggers,
 )
 from tankarr.numbering_reconciliation import reconcile_numbering
+from tankarr.redaction import redact_secrets
 from tankarr.series_category import known_category
 from tankarr.series_summary import publication_summary
 from tankarr.series_unit import is_volume_release, select_releases
@@ -1109,14 +1110,26 @@ class Database:
                 "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
             ).fetchone()
             if existing and previous_version < SCHEMA_VERSION:
+                backup_name: str | None = None
                 if before_migration is not None:
-                    before_migration()
+                    backup = before_migration()
+                    if isinstance(backup, dict) and backup.get("name"):
+                        backup_name = str(backup["name"])
                 else:
                     from tankarr.backups import DatabaseBackups
 
-                    DatabaseBackups(
+                    backup = DatabaseBackups(
                         self.path, self.path.parent / "backups", retain=7
                     ).create()
+                    backup_name = str(backup["name"])
+                logger.info(
+                    "Database at schema v%s, upgrading to v%s (backup: %s)",
+                    previous_version,
+                    SCHEMA_VERSION,
+                    self.path.parent / "backups" / backup_name
+                    if backup_name
+                    else "none",
+                )
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
             # Jobs created before the ledger existed are Tankarr's torrents too.
@@ -1475,10 +1488,11 @@ class Database:
                 WHERE status IN ('queued','running','downloading','packaging','importing')
                 """
             )
-            connection.execute(
+            recovered = connection.execute(
                 "UPDATE download_job SET status='queued', message='Recovered after restart' "
                 "WHERE status IN ('running', 'downloading', 'packaging', 'importing')"
-            )
+            ).rowcount
+            logger.info("Recovered %s active jobs to queued after restart", recovered)
             connection.execute(
                 "UPDATE torrent_download SET status='queued', "
                 "message='Recovered after restart', updated_at=? "
@@ -1492,27 +1506,32 @@ class Database:
             # then persisted as release-specific blocks, preventing every source
             # for the logical chapter from being retried. They carry no evidence
             # about the release itself and must not survive an upgrade.
-            connection.execute(
+            legacy_deleted = connection.execute(
                 "DELETE FROM release_block WHERE reason IN (?, ?)",
                 (
                     "Local series have no remote source",
                     "RuntimeError: Local series have no remote source",
                 ),
-            )
-            connection.execute(
+            ).rowcount
+            legacy_deleted += connection.execute(
                 "DELETE FROM source_failure WHERE last_reason IN (?, ?)",
                 (
                     "Local series have no remote source",
                     "RuntimeError: Local series have no remote source",
                 ),
-            )
-            connection.execute(
+            ).rowcount
+            legacy_deleted += connection.execute(
                 "DELETE FROM source_health WHERE last_reason IN (?, ?)",
                 (
                     "Local series have no remote source",
                     "RuntimeError: Local series have no remote source",
                 ),
-            )
+            ).rowcount
+            if legacy_deleted:
+                logger.info(
+                    "Migration deleted %s legacy source failure/block/health rows",
+                    legacy_deleted,
+                )
             # Copy stored per series before the wording changed; the reason
             # is a stable hint, not history, so old rows adopt the new text.
             for previous in (
@@ -1537,7 +1556,7 @@ class Database:
 
         retired = ("mangadex", "mangapill")
         placeholders = ",".join("?" for _ in retired)
-        connection.execute(
+        retired_series = connection.execute(
             f"""
             UPDATE manga
             SET provider='catalogue',
@@ -1549,13 +1568,13 @@ class Database:
             WHERE provider IN ({placeholders})
             """,
             (utc_now(), *retired),
-        )
-        connection.execute(
+        ).rowcount
+        deleted_rows = connection.execute(
             f"DELETE FROM manga_release_source WHERE provider IN ({placeholders})",
             retired,
-        )
+        ).rowcount
         active = ("queued", "running", "downloading", "packaging", "importing")
-        connection.execute(
+        deleted_rows += connection.execute(
             f"""
             DELETE FROM download_job
             WHERE status NOT IN ({",".join("?" for _ in active)})
@@ -1565,15 +1584,21 @@ class Database:
               )
             """,
             (*active, *retired),
-        )
-        connection.execute(
+        ).rowcount
+        deleted_rows += connection.execute(
             f"""
             DELETE FROM chapter_release
             WHERE provider IN ({placeholders}) AND downloaded=0
               AND id NOT IN (SELECT chapter_id FROM download_job)
             """,
             retired,
-        )
+        ).rowcount
+        if retired_series or deleted_rows:
+            logger.info(
+                "Retired direct providers mangadex/mangapill: %s series, %s rows deleted",
+                retired_series,
+                deleted_rows,
+            )
 
     @staticmethod
     def _merge_provider_metadata_correlations(
@@ -3236,6 +3261,13 @@ class Database:
                     str(reason)[:500],
                     utc_now(),
                 ),
+            )
+            logger.info(
+                "Release source rejection recorded: %s %s for manga %s: %s",
+                provider,
+                provider_manga_id,
+                manga_id,
+                redact_secrets(str(reason)[:500]),
             )
 
     def clear_release_source_rejection(
@@ -7014,6 +7046,9 @@ class Database:
             (ADOPTED_PROVIDER, *parameters),
         ).fetchone()
         if row is not None:
+            logger.warning(
+                "Refused to delete adopted read-only-library book %s", row["id"]
+            )
             raise AdoptedFileProtected(
                 "This book lives in a read-only library. Tankarr does not delete "
                 "or replace it; remove it from Read-only libraries instead."
@@ -7588,6 +7623,11 @@ class Database:
                 raise KeyError(chapter_id)
             refusal = self._volumes_only_refusal(connection, manga_id, chapter)
             if refusal:
+                logger.info(
+                    "create_job refused for chapter %s: VolumesOnlyRefusal: %s",
+                    chapter_id,
+                    redact_secrets(str(refusal)),
+                )
                 raise VolumesOnlyRefusal(refusal)
             # A numbered prelude has its own stable filename and identity. It
             # must never borrow the homonymous ordinary chapter's number,
@@ -7601,6 +7641,10 @@ class Database:
                     or chapter["canonical_chapter"] is None
                 )
             ):
+                logger.info(
+                    "create_job refused for chapter %s: unresolved numbering",
+                    chapter_id,
+                )
                 raise ValueError(
                     "Release numbering is unresolved; map it to a canonical chapter first"
                 )
@@ -7609,6 +7653,9 @@ class Database:
                     "SELECT 1 FROM release_block WHERE chapter_id=?", (chapter_id,)
                 ).fetchone()
                 if blocked is not None:
+                    logger.info(
+                        "create_job refused for chapter %s: blocked", chapter_id
+                    )
                     raise ReleaseBlocked(chapter_id)
             active = connection.execute(
                 JOB_SELECT
@@ -7723,8 +7770,14 @@ class Database:
                 (job_id,),
             ).fetchone()
             if target is None or str(target["status"]) != "queued":
+                logger.debug("claim_queued_job %s skipped: not queued", job_id)
                 return None
             if float(target["next_retry_at"] or 0) > datetime.now(UTC).timestamp():
+                logger.debug(
+                    "claim_queued_job %s skipped: retry at %s",
+                    job_id,
+                    target["next_retry_at"],
+                )
                 return None
             from tankarr.source_circuit import source_gate_key
 
@@ -7737,6 +7790,9 @@ class Database:
                 ),
             ).fetchone()
             if gate and float(gate[0]) > datetime.now(UTC).timestamp():
+                logger.debug(
+                    "claim_queued_job %s skipped: source circuit gate open", job_id
+                )
                 return None
             refusal = self._volumes_only_refusal(
                 connection, str(target["manga_id"]), target
@@ -8304,6 +8360,14 @@ class Database:
                     now,
                     now,
                 ),
+            )
+            logger.debug(
+                "Wanted attempt recorded: manga %s slot %s channel %s -> %s (%s)",
+                manga_id,
+                slot_key,
+                channel,
+                outcome,
+                redact_secrets(str(detail or "")[:500]),
             )
 
     def wanted_attempts(self, manga_id: str) -> dict[str, list[dict[str, Any]]]:
@@ -10357,6 +10421,10 @@ class Database:
             """,
             ("page_quality_measure_version", MEASURE_VERSION, utc_now()),
         )
+        logger.info(
+            "Migration wiped %s page_quality measurements (measure version changed)",
+            forgotten,
+        )
         return int(forgotten or 0)
 
     @staticmethod
@@ -10389,6 +10457,8 @@ class Database:
                     (whole.lstrip("0") or "0", row["id"]),
                 )
                 repaired += 1
+        if repaired:
+            logger.info("Migration repaired %s year-fraction labels", repaired)
         return repaired
 
     def unobtainable_indexer_volumes(self, manga_id: str) -> set[int]:
@@ -10455,6 +10525,10 @@ class Database:
         )
         connection.execute("DROP TABLE download_job")
         connection.execute("ALTER TABLE download_job_migrated RENAME TO download_job")
+        logger.info(
+            "Rebuilt download_job table "
+            "(legacy unique(chapter_id,status) constraint removed)"
+        )
 
     @staticmethod
     def _decode_chapter(row: sqlite3.Row) -> dict[str, Any]:

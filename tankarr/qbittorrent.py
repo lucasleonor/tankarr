@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
@@ -11,7 +12,10 @@ import httpx
 from tankarr import USER_AGENT
 from tankarr.config import Settings
 from tankarr.http import async_client
+from tankarr.redaction import redact_secrets
 from tankarr.torrent_utils import magnet_info_hash
+
+logger = logging.getLogger(__name__)
 
 
 class QBitTorrentError(RuntimeError):
@@ -88,6 +92,9 @@ class QBitTorrentClient:
                 200,
                 204,
             } or response.text.strip().casefold().startswith("fail"):
+                logger.warning(
+                    "qBittorrent authentication failed (HTTP %s)", response.status_code
+                )
                 raise QBitTorrentError("qBittorrent authentication failed")
             # The SID cookie now lives in the client's jar; qBittorrent keeps
             # it alive while it is used and answers 403 once it has expired.
@@ -96,9 +103,15 @@ class QBitTorrentClient:
             yield client
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 403:
+                logger.debug(
+                    "qBittorrent session expired (403/transport); re-authenticating"
+                )
                 self._authenticated = False  # the next call logs in again
             raise
         except httpx.TransportError:
+            logger.debug(
+                "qBittorrent session expired (403/transport); re-authenticating"
+            )
             self._authenticated = False  # qBittorrent may have restarted
             raise
 
@@ -129,6 +142,12 @@ class QBitTorrentClient:
             if current is not None:
                 current_path = str((current or {}).get("savePath") or "").rstrip("/")
                 if current_path != expected_path:
+                    logger.warning(
+                        "qBittorrent category %s conflict: save path mismatch (existing %s, configured %s)",
+                        category,
+                        current_path,
+                        expected_path,
+                    )
                     raise QBitTorrentError(
                         f"qBittorrent category {category!r} already exists with a "
                         "different save path"
@@ -143,6 +162,10 @@ class QBitTorrentClient:
                 data={"category": category, "savePath": expected_path},
             )
             if created.status_code == 409:
+                logger.warning(
+                    "qBittorrent category %s conflict: created concurrently (HTTP 409)",
+                    category,
+                )
                 raise QBitTorrentError(
                     f"qBittorrent category {category!r} was created concurrently; retry"
                 )
@@ -179,7 +202,13 @@ class QBitTorrentClient:
                 },
             )
             response.raise_for_status()
-            self._validate_add_response(response, expected_hash, "torrent")
+            self._validate_add_response(
+                response,
+                expected_hash,
+                "torrent",
+                f"tankarr-{release_id}.torrent",
+                release_id,
+            )
 
     async def add_magnet(
         self,
@@ -189,6 +218,7 @@ class QBitTorrentClient:
         expected_hash: str,
         paused: bool = False,
     ) -> None:
+        rid = release_id
         del release_id  # Kept parallel with add_torrent for provider-neutral callers.
         normalized_hash = str(expected_hash or "").casefold()
         try:
@@ -196,6 +226,11 @@ class QBitTorrentClient:
         except ValueError as exc:
             raise QBitTorrentError(str(exc)) from exc
         if actual_hash != normalized_hash:
+            logger.warning(
+                "qBittorrent rejected %s for release %s: magnet hash differs from the selected release",
+                redact_secrets(magnet_url),
+                rid,
+            )
             raise QBitTorrentError("Magnet hash differs from the selected release")
         await self.ensure_category()
         async with self._session() as client:
@@ -213,13 +248,17 @@ class QBitTorrentClient:
                 },
             )
             response.raise_for_status()
-            self._validate_add_response(response, expected_hash, "magnet")
+            self._validate_add_response(
+                response, expected_hash, "magnet", magnet_url, rid
+            )
 
     @staticmethod
     def _validate_add_response(
         response: httpx.Response,
         expected_hash: str,
         payload_label: str,
+        reference: str,
+        release_id: str,
     ) -> None:
         body = response.text.strip()
         if body in {"", "Ok."}:
@@ -242,6 +281,12 @@ class QBitTorrentClient:
                 successes = 0
             if failures == 0 and successes >= 1 and expected_hash.casefold() in added:
                 return
+        logger.warning(
+            "qBittorrent rejected %s for release %s: %s",
+            redact_secrets(reference),
+            release_id,
+            redact_secrets(body[:120]),
+        )
         raise QBitTorrentError(
             f"qBittorrent rejected the {payload_label}: {body[:120]}"
         )
@@ -316,6 +361,9 @@ class QBitTorrentClient:
         if current is None:
             return
         if str(current.get("category") or "") != self.settings.qbittorrent_category:
+            logger.warning(
+                "Refusing to delete torrent %s outside Tankarr's category", info_hash
+            )
             raise QBitTorrentError(
                 "Refusing to delete a torrent outside Tankarr's category"
             )

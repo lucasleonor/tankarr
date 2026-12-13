@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 from typing import Any
@@ -10,6 +11,7 @@ import httpx
 from tankarr import USER_AGENT
 from tankarr.config import Settings
 from tankarr.http import async_client
+from tankarr.redaction import redact_secrets
 from tankarr.sabnzbd import nzb_pseudo_hash
 from tankarr.torrent_utils import (
     INFO_HASH_PATTERN,
@@ -45,6 +47,9 @@ RAW_RELEASE_MARKER_PATTERN = re.compile(
     r"(?:\[|\()[^\]\)]{0,12}raw[^\]\)]{0,12}(?:\]|\))",
     re.IGNORECASE,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class ProwlarrError(RuntimeError):
@@ -156,6 +161,14 @@ class ProwlarrClient:
                 continue
             seen_hashes.add(release["info_hash"])
             output.append(release)
+        dropped = len(payload) - len(output)
+        if dropped:
+            logger.debug(
+                "Prowlarr search '%s': dropped %s of %s raw results (unparseable/duplicate hash)",
+                normalized,
+                dropped,
+                len(payload),
+            )
         output.sort(
             key=lambda item: (
                 int(item["match_score"]),
@@ -177,6 +190,10 @@ class ProwlarrClient:
             raise ValueError("Invalid Prowlarr info hash")
         if str(download_ref).startswith("magnet:"):
             if magnet_info_hash(download_ref) != normalized_hash:
+                logger.warning(
+                    "Prowlarr download failed for hash %s: magnet hash differs from the search result",
+                    normalized_hash,
+                )
                 raise ValueError("Prowlarr magnet hash differs from its search result")
             return "magnet", download_ref
 
@@ -189,6 +206,11 @@ class ProwlarrClient:
                         headers={"Accept": "application/x-bittorrent"},
                     )
                 except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Prowlarr download failed for hash %s: %s",
+                        normalized_hash,
+                        redact_secrets(f"{type(exc).__name__}: {exc}")[:200],
+                    )
                     raise ProwlarrError(
                         f"Prowlarr download failed: {type(exc).__name__}"
                     ) from exc
@@ -196,6 +218,10 @@ class ProwlarrClient:
                     location = str(response.headers.get("location") or "")
                     if location.startswith("magnet:"):
                         if magnet_info_hash(location) != normalized_hash:
+                            logger.warning(
+                                "Prowlarr download failed for hash %s: redirect hash mismatch",
+                                normalized_hash,
+                            )
                             raise ValueError(
                                 "Prowlarr redirect hash differs from its search result"
                             )
@@ -203,22 +229,45 @@ class ProwlarrClient:
                     current = self._safe_download_ref(location, normalized_hash)
                     continue
                 if response.status_code in {401, 403}:
+                    logger.warning(
+                        "Prowlarr download failed for hash %s: HTTP %s (API key rejected)",
+                        normalized_hash,
+                        response.status_code,
+                    )
                     raise ProwlarrError("Prowlarr rejected the API key")
                 try:
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Prowlarr download failed for hash %s: HTTP %s",
+                        normalized_hash,
+                        response.status_code,
+                    )
                     raise ProwlarrError(
                         f"Prowlarr download failed with HTTP {response.status_code}"
                     ) from exc
                 if len(response.content) > MAX_TORRENT_BYTES:
+                    logger.warning(
+                        "Prowlarr download failed for hash %s: size limit exceeded (%s bytes)",
+                        normalized_hash,
+                        len(response.content),
+                    )
                     raise ValueError(
                         "Prowlarr torrent exceeds the metadata safety limit"
                     )
                 if torrent_info_hash(response.content) != normalized_hash:
+                    logger.warning(
+                        "Prowlarr download failed for hash %s: torrent content hash mismatch",
+                        normalized_hash,
+                    )
                     raise ValueError(
                         "Prowlarr torrent hash differs from its search result"
                     )
                 return "torrent", response.content
+        logger.warning(
+            "Prowlarr download failed for hash %s: more than 2 redirects",
+            normalized_hash,
+        )
         raise ProwlarrError("Prowlarr returned too many download redirects")
 
     @staticmethod
@@ -253,31 +302,54 @@ class ProwlarrClient:
         language: str,
     ) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
+            logger.debug(
+                "Release dropped from unknown indexer: result is not an object"
+            )
             return None
         protocol = str(raw.get("protocol") or "").casefold()
         if protocol not in {"torrent", "usenet"}:
+            logger.debug(
+                "Release dropped from %s: unsupported protocol %r",
+                str(raw.get("indexer") or "unknown"),
+                protocol or "none",
+            )
             return None
         title = " ".join(str(raw.get("title") or "").split()).strip()
         indexer_id = _positive_integer(raw.get("indexerId"))
         indexer = " ".join(str(raw.get("indexer") or "").split()).strip()
         if not title or indexer_id is None or not indexer:
+            logger.debug(
+                "Release dropped from %s: missing title, indexer id or indexer name",
+                indexer or "unknown",
+            )
             return None
         if protocol == "usenet":
             # NZBs have no info hash: a stable digest of the release guid
             # plays that role so the job table and the UI treat both alike.
             guid = str(raw.get("guid") or raw.get("downloadUrl") or "").strip()
             if not guid:
+                logger.debug(
+                    "Release dropped from %s: usenet release has no guid", indexer
+                )
                 return None
             info_hash = nzb_pseudo_hash(guid)
             download_ref = str(raw.get("downloadUrl") or "").strip()
             if not download_ref.startswith(("http://", "https://")):
+                logger.debug(
+                    "Release dropped from %s: download reference is not an HTTP(S) URL",
+                    indexer,
+                )
                 return None
         else:
             info_hash = str(raw.get("infoHash") or "").strip().casefold()
             if INFO_HASH_PATTERN.fullmatch(info_hash) is None:
+                logger.debug("Release dropped from %s: invalid info hash", indexer)
                 return None
             download_ref = self._release_download_ref(raw, info_hash)
             if download_ref is None:
+                logger.debug(
+                    "Release dropped from %s: no usable download reference", indexer
+                )
                 return None
         category_ids, category_names = self._release_categories(raw.get("categories"))
         # Some indexers supply language markers as tags or flags rather than
@@ -293,12 +365,19 @@ class ProwlarrClient:
         if language.casefold() == "en" and self._clearly_non_english_release(
             title, [*category_names, *tags]
         ):
+            logger.debug("Release dropped from %s: non-English release", indexer)
             return None
         selected = self.settings.prowlarr_category_id_set
         if selected and not category_ids.intersection(selected):
+            logger.debug(
+                "Release dropped from %s: category not in the configured set", indexer
+            )
             return None
         configured_indexers = self.settings.prowlarr_indexer_id_set
         if configured_indexers and indexer_id not in configured_indexers:
+            logger.debug(
+                "Release dropped from %s: indexer not in the configured set", indexer
+            )
             return None
         volume, chapter = release_number_hints(title)
         size_bytes = _nonnegative_integer(raw.get("size"))
@@ -384,14 +463,21 @@ class ProwlarrClient:
     def _safe_download_ref(self, raw: object, expected_hash: str) -> str:
         value = str(raw or "").strip()
         if not value or len(value) > 65_535:
+            logger.warning("Unsafe download reference refused: invalid reference")
             raise ValueError("Invalid Prowlarr download reference")
         if value.startswith("magnet:"):
             if magnet_info_hash(value) != expected_hash:
+                logger.warning(
+                    "Unsafe download reference refused: magnet hash differs from the expected release"
+                )
                 raise ValueError("Prowlarr magnet hash differs from its search result")
             return value
         parsed = urlsplit(value)
         base = urlsplit(str(self.settings.prowlarr_url or ""))
         if parsed.username or parsed.password or parsed.fragment:
+            logger.warning(
+                "Unsafe download reference refused: credential or fragment in the URL"
+            )
             raise ValueError("Unsafe Prowlarr download reference")
         if parsed.scheme or parsed.netloc:
             if (
@@ -399,8 +485,14 @@ class ProwlarrClient:
                 or parsed.hostname != base.hostname
                 or parsed.port != base.port
             ):
+                logger.warning(
+                    "Unsafe download reference refused: download reference changed origin"
+                )
                 raise ValueError("Prowlarr download reference changed origin")
         if not re.fullmatch(r"/[1-9][0-9]*/download", parsed.path):
+            logger.warning(
+                "Unsafe download reference refused: unsupported download path"
+            )
             raise ValueError("Unsupported Prowlarr download path")
         query = [
             (key, item)
@@ -408,6 +500,9 @@ class ProwlarrClient:
             if key.casefold() != "apikey"
         ]
         if not query:
+            logger.warning(
+                "Unsafe download reference refused: download reference is incomplete"
+            )
             raise ValueError("Prowlarr download reference is incomplete")
         return urlunsplit(("", "", parsed.path, urlencode(query, doseq=True), ""))
 

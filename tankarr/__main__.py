@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import logging
+
 import uvicorn
 
+from tankarr import __version__
 from tankarr.config import get_settings
 from tankarr.logs import configure_logging
+
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
@@ -13,7 +18,15 @@ def main() -> None:
     # never reaching the container output. Configure the root logger first
     # (console for `docker logs`, a rotating file for the System page) and let
     # uvicorn use it instead of replacing it.
-    configure_logging(settings)
+    log_file = configure_logging(settings)
+    logger.info(
+        "Tankarr %s starting on %s:%s (log level %s, log file %s)",
+        __version__,
+        settings.host,
+        settings.port,
+        settings.log_level,
+        log_file if log_file is not None else "console-only",
+    )
     uvicorn.run(
         "tankarr.app:create_app",
         factory=True,

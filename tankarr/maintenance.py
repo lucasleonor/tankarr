@@ -193,6 +193,12 @@ class MaintenanceWorker:
 
         now = now or datetime.now().astimezone()
         nightly = force or 3 <= now.hour < 6
+        logger.debug(
+            "Nightly tick: lock_held=%s nightly_window=%s repair_pending=%s",
+            self._lock.locked(),
+            nightly,
+            self._state["repair_pending"],
+        )
         if self._lock.locked() or (not nightly and not self._state["repair_pending"]):
             return
         async with self._lock:
@@ -206,6 +212,7 @@ class MaintenanceWorker:
                     continue
                 job = self._state["jobs"][name]
                 if not force and not self._due(job, now):
+                    logger.debug("Nightly job %s not due yet; skipping", name)
                     continue
                 blocked = await asyncio.to_thread(self._blocked)
                 if name == "cleanup":
@@ -222,6 +229,12 @@ class MaintenanceWorker:
                         status="skipped",
                         error=blocked,
                         retry_after=(now + timedelta(minutes=5)).isoformat(),
+                    )
+                    logger.warning(
+                        "Nightly job %s skipped: %s (retry at %s)",
+                        name,
+                        blocked,
+                        job["retry_after"],
                     )
                     await self._save()
                     continue
@@ -278,6 +291,13 @@ class MaintenanceWorker:
             or result.get("replacement_files_deferred")
             or any(not action.get("safe", False) for action in report["actions"])
         ):
+            logger.warning(
+                "Automatic repair refused: organization_blocked=%s deferred=%s duplicate_removals=%s unsafe_actions=%s",
+                bool(result.get("organization_blocked")),
+                bool(result.get("deferred")),
+                bool(result.get("planned_duplicate_removals")),
+                sum(1 for action in report["actions"] if not action.get("safe", False)),
+            )
             raise RuntimeError("Automatic library repair is deferred or blocked")
         if report["actions"]:
             if not report["snapshot"]:
@@ -323,6 +343,10 @@ class MaintenanceWorker:
 
     async def apply_repair(self, revision: object) -> dict[str, Any]:
         if self._lock.locked():
+            logger.warning(
+                "Repair apply refused: %s",
+                "Maintenance is already running; try again after it finishes",
+            )
             raise ValueError(
                 "Maintenance is already running; try again after it finishes"
             )
@@ -333,14 +357,22 @@ class MaintenanceWorker:
                 or revision != repair["revision"]
                 or not repair["can_apply"]
             ):
+                logger.warning(
+                    "Repair apply refused: %s",
+                    "Repair review changed or was already applied; reload System",
+                )
                 raise ValueError(
                     "Repair review changed or was already applied; reload System"
                 )
             blocked = await asyncio.to_thread(self._blocked)
             if blocked:
+                logger.warning("Repair apply refused: %s", blocked)
                 raise ValueError(blocked)
             snapshot = repair.get("snapshot")
             if not snapshot:
+                logger.warning(
+                    "Repair apply refused: %s", "A current repair review is required"
+                )
                 raise ValueError("A current repair review is required")
             # Consume the review durably before starting a mutation. A failed or
             # interrupted apply must never silently replay on another click.

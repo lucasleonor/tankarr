@@ -1,11 +1,35 @@
 from __future__ import annotations
 
+import functools
+import logging
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from tankarr.database import logical_chapter_coverage
 from tankarr.monitoring import TERMINAL_PUBLICATION_STATUSES
 from tankarr.series_summary import CONTINUING_STATUSES
+
+logger = logging.getLogger(__name__)
+
+
+def _log_completeness_verdict(func):  # noqa: ANN001, ANN202 - additive logging wrapper
+    """Log the verdict of every completeness assessment, whatever the return path."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        verdict = func(*args, **kwargs)
+        manga = args[0] if args else kwargs.get("manga") or {}
+        language = str(kwargs.get("language") or "").strip().upper() or "SELECTED"
+        logger.info(
+            "Completeness for %s [%s]: status=%s — %s",
+            manga.get("id"),
+            language,
+            verdict.get("status"),
+            verdict.get("message"),
+        )
+        return verdict
+
+    return wrapper
 
 
 def _positive_integer(value: object) -> int | None:
@@ -55,6 +79,7 @@ def _provider_label(manga: dict[str, Any]) -> str:
     }.get(provider, source_name or provider.replace("_", " ").title())
 
 
+@_log_completeness_verdict
 def assess_chapter_completeness(
     manga: dict[str, Any],
     chapters: list[dict[str, Any]],

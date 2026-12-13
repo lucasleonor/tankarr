@@ -170,6 +170,7 @@ class TorrentManager:
                 self.last_error = None
             except Exception as exc:  # noqa: BLE001 - durable jobs remain retryable
                 self.last_error = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+                logger.warning("Torrent monitor poll failed: %s", self.last_error)
             loop_now = asyncio.get_running_loop().time()
             if (
                 self._last_orphan_sweep_at is None
@@ -248,6 +249,11 @@ class TorrentManager:
         self.service.assert_mutations_allowed()
         try:
             if not job.get("content_path"):
+                logger.warning(
+                    "Payload retirement refused for job %s: %s",
+                    job["id"],
+                    "the rejected download has no recorded payload path",
+                )
                 raise ValueError("The rejected download has no recorded payload path")
             content = Path(str(job["content_path"]))
             if self._is_direct(job):
@@ -261,16 +267,31 @@ class TorrentManager:
                 )
                 configured = getattr(self.settings, key, None)
                 if configured is None:
+                    logger.warning(
+                        "Payload retirement refused for job %s: %s",
+                        job["id"],
+                        "the download mount is not configured",
+                    )
                     raise ValueError("The download mount is not configured")
                 root = Path(configured)
             resolved = content.resolve()
             resolved_root = root.resolve()
             if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+                logger.warning(
+                    "Payload retirement refused for job %s: %s",
+                    job["id"],
+                    "the payload is outside its configured download mount",
+                )
                 raise ValueError("The payload is outside its configured download mount")
             library = getattr(self.settings, "library_dir", None)
             if library is not None:
                 library = Path(library).resolve()
                 if resolved.is_relative_to(library) or library.is_relative_to(resolved):
+                    logger.warning(
+                        "Payload retirement refused for job %s: %s",
+                        job["id"],
+                        "a download payload cannot contain library files",
+                    )
                     raise ValueError("A download payload cannot contain library files")
             with self.database.connect() as connection:
                 references = connection.execute(
@@ -286,6 +307,11 @@ class TorrentManager:
                     if resolved.is_relative_to(other_path) or other_path.is_relative_to(
                         resolved
                     ):
+                        logger.warning(
+                            "Payload retirement refused for job %s: %s",
+                            job["id"],
+                            "another download still references this payload",
+                        )
                         raise ValueError(
                             "Another download still references this payload"
                         )
@@ -294,6 +320,11 @@ class TorrentManager:
             if not self._is_direct(job):
                 if job.get("protocol") == "usenet":
                     if self.sabnzbd is None or not job.get("client_id"):
+                        logger.warning(
+                            "Payload retirement refused for job %s: %s",
+                            job["id"],
+                            "the Usenet client is unavailable",
+                        )
                         raise ValueError("The Usenet client is unavailable")
                     await self.sabnzbd.delete(str(job["client_id"]), delete_files=False)
                 else:
@@ -310,6 +341,11 @@ class TorrentManager:
                 ),
             )
             if result.get("source_recreated"):
+                logger.warning(
+                    "Payload retirement refused for job %s: %s",
+                    job["id"],
+                    "a different payload appeared after this retirement; it was preserved",
+                )
                 raise ValueError(
                     "A different payload appeared after this retirement; it was preserved"
                 )
@@ -338,6 +374,11 @@ class TorrentManager:
         """
 
         note = "payload retained on the read-only download mount for review"
+        logger.info(
+            "Job %s payload retained on read-only mount for review at %s",
+            job["id"],
+            job["content_path"],
+        )
         evidence = dict(job.get("language_evidence") or {})
         evidence["retired_payload"] = str(job["content_path"])
         return self.database.update_torrent_download(
@@ -372,6 +413,12 @@ class TorrentManager:
 
         minutes = int(
             getattr(self.settings, "torrent_metadata_timeout_minutes", 30) or 30
+        )
+        logger.warning(
+            "Job %s abandoned: no peer delivered metadata for %s in %s min; hash kept so another release is tried",
+            job["id"],
+            job["info_hash"],
+            minutes,
         )
         try:
             await self.qbittorrent.delete_torrent(job["info_hash"], delete_files=True)
@@ -555,6 +602,12 @@ class TorrentManager:
             "foreign": len(foreign),
             "foreign_names": sorted(foreign)[:20],
         }
+        logger.info(
+            "Orphan sweep: seen=%s removed=%s foreign=%s",
+            len(torrents),
+            len(removed),
+            len(foreign),
+        )
         return {"seen": len(torrents), "removed": len(removed), "foreign": len(foreign)}
 
     async def foreign_torrents(self) -> list[dict[str, Any]]:
@@ -965,20 +1018,40 @@ class TorrentManager:
                 )
         normalized_provider = str(provider or "").casefold()
         if normalized_provider not in TORRENT_IMPORT_PROVIDERS:
+            logger.info(
+                "Grab refused for %s/%s: unsupported provider",
+                normalized_provider,
+                release_id,
+            )
             raise ValueError("Unsupported torrent release provider")
         cached = self._release_cache.get((manga_id, normalized_provider, release_id))
         now = asyncio.get_running_loop().time()
         if cached is None or now - cached[0] > 900:
+            logger.info(
+                "Grab refused for %s/%s: cached search result expired",
+                normalized_provider,
+                release_id,
+            )
             raise ValueError("Search releases again before selecting this result")
         release = dict(cached[1])
         existing = self.database.get_torrent_download_by_hash(release["info_hash"])
         if existing is not None:
             if existing["manga_id"] != manga_id:
+                logger.info(
+                    "Grab refused for %s/%s: torrent already assigned to another series",
+                    normalized_provider,
+                    release_id,
+                )
                 raise ValueError("This torrent is already assigned to another series")
             existing_translation = (existing.get("language_evidence") or {}).get(
                 "translation_request"
             )
             if existing_translation != translation:
+                logger.info(
+                    "Grab refused for %s/%s: download already has a different import purpose",
+                    normalized_provider,
+                    release_id,
+                )
                 raise ValueError("This download already has a different import purpose")
             # A grab that failed is not an answer to a new one: the operator is
             # asking for this release again, with a reference that works now.
@@ -1024,6 +1097,12 @@ class TorrentManager:
                     status="failed",
                     message=redact_secrets(f"{type(exc).__name__}: {exc}"),
                 )
+                logger.info(
+                    "Grab refused for %s/%s: %s",
+                    normalized_provider,
+                    release_id,
+                    redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                )
                 raise
         try:
             current = await self.qbittorrent.torrent_info(release["info_hash"])
@@ -1044,6 +1123,12 @@ class TorrentManager:
                 job["id"],
                 status="failed",
                 message=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            )
+            logger.info(
+                "Grab refused for %s/%s: %s",
+                normalized_provider,
+                release_id,
+                redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
             )
             raise
 
@@ -1105,6 +1190,11 @@ class TorrentManager:
                     if current is None:
                         # Deleted by hand in qBittorrent: the job fails and is not
                         # re-grabbed automatically; Retry re-adds the same release.
+                        logger.warning(
+                            "Job %s failed: torrent %s removed from qBittorrent outside Tankarr",
+                            job["id"],
+                            job["info_hash"],
+                        )
                         self.database.update_torrent_download(
                             job["id"],
                             status="failed",
@@ -1283,6 +1373,11 @@ class TorrentManager:
             return
         client = "SABnzbd" if usenet else "qBittorrent"
         message = f"Download moved outside Tankarr's {client} category; restore the category before retrying"
+        logger.warning(
+            "Job %s failed: download moved outside Tankarr's %s category",
+            job["id"],
+            category,
+        )
         self.database.update_torrent_download(
             job["id"],
             status="failed" if job["status"] in POLLABLE_STATUSES else None,
@@ -1352,6 +1447,7 @@ class TorrentManager:
         if normalized in FAILED_QBIT_STATES:
             status = "failed"
             message = f"qBittorrent state: {qbit_state}"
+            logger.warning("Job %s failed: qBittorrent state %s", job["id"], qbit_state)
         elif progress >= 1 or normalized in COMPLETE_QBIT_STATES:
             status = "completed"
             progress = 1.0

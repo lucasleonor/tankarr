@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -12,6 +13,8 @@ from tankarr.metadata.base import (
     normalized_person,
 )
 from tankarr.providers.base import ProviderHTTP
+
+logger = logging.getLogger(__name__)
 
 
 class MangaUpdatesMetadataSource(MetadataSource):
@@ -110,6 +113,7 @@ class MangaUpdatesMetadataSource(MetadataSource):
             return []
         cached = self._author_series_cache.get(cache_key)
         if cached is not None:
+            logger.debug("MangaUpdates author cache hit for %s", author)
             return [dict(item) for item in cached[:limit]]
 
         response = await self.api.request(
@@ -191,6 +195,7 @@ class MangaUpdatesMetadataSource(MetadataSource):
 
         result = list(candidates.values())
         self._author_series_cache[cache_key] = result
+        logger.debug("MangaUpdates cached %d author series for %s", len(result), author)
         return [dict(item) for item in result[:limit]]
 
     async def get_author_profile(self, author: str) -> dict[str, Any] | None:

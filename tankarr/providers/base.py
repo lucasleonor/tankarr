@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import heapq
+import logging
 import math
 import random
 from collections.abc import Awaitable, Callable
@@ -16,6 +17,9 @@ import httpx
 
 from tankarr.http import async_client
 from tankarr.metrics import external_request_resource, record_external_request
+from tankarr.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 SearchDiagnostic = dict[str, str]
@@ -216,15 +220,38 @@ class ProviderHTTP:
                     retry_statuses.append(response.status_code)
                     await asyncio.sleep(self._retry_delay(attempt, response))
                     continue
+                logger.warning(
+                    "Provider request failed after %s attempts: %s %s -> HTTP %s (%s)",
+                    self.max_attempts,
+                    method,
+                    redact_secrets(url),
+                    last_status,
+                    retry_statuses,
+                )
                 raise ProviderUnavailableError(
                     f"{method} {url} failed after retries: {last_error}",
                     status_code=last_status,
                 )
+            log = logger.debug if response.status_code == 404 else logger.warning
+            log(
+                "Provider returned HTTP %s for %s %s",
+                response.status_code,
+                method,
+                redact_secrets(url),
+            )
             response.raise_for_status()
             response.extensions["tankarr_network_seconds"] = network_seconds
             response.extensions["tankarr_rate_wait_seconds"] = total_rate_wait
             response.extensions["tankarr_retry_statuses"] = tuple(retry_statuses)
             return response
+        logger.warning(
+            "Provider request failed after %s attempts: %s %s -> HTTP %s (%s)",
+            self.max_attempts,
+            method,
+            redact_secrets(url),
+            last_status,
+            retry_statuses,
+        )
         raise ProviderUnavailableError(
             f"{method} {url} failed after retries: {last_error}",
             status_code=last_status,
@@ -295,6 +322,10 @@ class ProviderHTTP:
                         await asyncio.sleep(retry_delay)
                         continue
                     if partial.stat().st_size == 0:
+                        logger.warning(
+                            "Provider returned an empty file for %s",
+                            redact_secrets(url),
+                        )
                         raise ProviderRequestError(f"Empty file returned for {url}")
                     partial.replace(destination)
                     return destination

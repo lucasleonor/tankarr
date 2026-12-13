@@ -122,6 +122,7 @@ class UpdateChecker:
         """Check once after startup, then daily; hourly while GitHub is unreachable."""
 
         if not self.enabled:
+            logger.debug("Update check disabled; loop not started")
             return
         await asyncio.sleep(STARTUP_DELAY_SECONDS)
         while True:

@@ -25,6 +25,7 @@ input always yields the same choice.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ from urllib.parse import urlsplit
 
 from tankarr.catalogue_consensus import count_is_reliable
 from tankarr.source_health import NEUTRAL_COMPONENT
+
+logger = logging.getLogger(__name__)
 
 FRESH_WINDOW_DAYS = 21
 SUSPECT_PAGE_COUNT = 5
@@ -498,7 +501,7 @@ class SourceRanking:
         candidates = list(releases)
         if not candidates:
             return None
-        return min(
+        chosen = min(
             candidates,
             key=lambda item: (
                 bool(preferred_source)
@@ -515,6 +518,27 @@ class SourceRanking:
                 ),
             ),
         )
+        logger.debug(
+            "Selected release %s for slot of %s (phase=%s, class=%s, rank=%s, demoted=%s)",
+            chosen.get("id"),
+            chosen.get("manga_id"),
+            phase,
+            source_class(
+                provider=chosen.get("provider"),
+                source_key=chosen.get("source_key"),
+                source_name=chosen.get("source_name"),
+            ),
+            self.sort_key(
+                chosen,
+                phase=phase,
+                official_hosts=official_hosts,
+                demoted_sources=demoted_sources,
+                health=health,
+            ),
+            bool(demoted_sources)
+            and any(key in demoted_sources for key in release_source_keys(chosen)),
+        )
+        return chosen
 
 
 def _descending(text: str) -> str:

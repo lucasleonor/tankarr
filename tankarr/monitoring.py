@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from tankarr.series_summary import TERMINAL_STATUSES
+
+logger = logging.getLogger(__name__)
 
 MONITOR_MODES = frozenset({"all", "future", "existing", "none"})
 FUTURE_MONITOR_MODES = frozenset({"all", "future"})
@@ -28,6 +31,21 @@ def _chapter_number(value: Any) -> Decimal | None:
 
 
 def evaluate_future_monitoring(
+    manga: dict[str, Any], chapters: list[dict[str, Any]]
+) -> tuple[bool, str]:
+    """Log the future-monitoring decision the caller asked for."""
+
+    enabled, reason = _evaluate_future_monitoring(manga, chapters)
+    logger.info(
+        "Future monitoring for %s: %s (%s)",
+        manga.get("id"),
+        "enabled" if enabled else "disabled",
+        reason,
+    )
+    return enabled, reason
+
+
+def _evaluate_future_monitoring(
     manga: dict[str, Any], chapters: list[dict[str, Any]]
 ) -> tuple[bool, str]:
     """Decide whether future translated releases can still reasonably appear.

@@ -9,7 +9,10 @@ continues with whatever is still due instead of starting the alphabet again.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 DAILY_SECONDS = 86400.0
 WEEKLY_SECONDS = 7 * DAILY_SECONDS
@@ -101,7 +104,19 @@ def should_defer(
     if not started:
         return False
     if elapsed >= budget:
+        logger.debug(
+            "Series deferred by cycle budget: elapsed=%.1fs budget=%.1fs hot=%s",
+            elapsed,
+            budget,
+            hot,
+        )
         return True
     if hot and reserve_for_cold and elapsed >= HOT_BUDGET_SHARE * budget:
+        logger.debug(
+            "Series deferred by cycle budget: elapsed=%.1fs budget=%.1fs hot=%s",
+            elapsed,
+            budget,
+            hot,
+        )
         return True
     return False

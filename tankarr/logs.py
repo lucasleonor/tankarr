@@ -57,6 +57,8 @@ def apply_log_level(settings: Settings) -> int:
     """Move the root logger to the configured level; returns the numeric level."""
 
     level = getattr(logging, normalize_log_level(settings.log_level).upper())
+    if logging.getLogger().level != level:
+        logger.info("Log level set to %s", logging.getLevelName(level).lower())
     logging.getLogger().setLevel(level)
     for name in QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -186,6 +188,7 @@ def tail_log(
     count = max(1, min(int(lines), MAX_TAIL_LINES))
     path = log_path(settings)
     if not path.is_file():
+        logger.debug("Log tail: file %s not present, returning empty", path)
         return []
     # Filtering discards most lines, so read more than asked and trim after.
     raw = _read_last_lines(path, count if minimum_level is None else count * 20)

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _CGROUP = Path("/sys/fs/cgroup")
@@ -325,6 +328,7 @@ class AdaptivePageConcurrency:
     ) -> int:
         ceiling = max(1, int(ceiling))
         self.last_ceiling = ceiling
+        previous_concurrency = self.current_concurrency
         if self.latency_ewma_seconds is None:
             desired = min(self.initial_concurrency, ceiling)
         else:
@@ -376,7 +380,15 @@ class AdaptivePageConcurrency:
             )
         else:
             self.current_concurrency = desired
-        return max(1, min(ceiling, self.current_concurrency))
+        result = max(1, min(ceiling, self.current_concurrency))
+        if previous_concurrency is not None and result != previous_concurrency:
+            logger.debug(
+                "Page concurrency %s->%s (failure_pressure=%.2f)",
+                previous_concurrency,
+                result,
+                self.failure_pressure,
+            )
+        return result
 
     def status(self) -> dict[str, Any]:
         return {
@@ -480,6 +492,7 @@ class AdaptivePipelineConcurrency:
         observed_at = monotonic() if now is None else now
         pressure = self._sample(observed_at)
         page = page_status or {}
+        previous_concurrency = self.current_concurrency
         if configured_ceiling is not None:
             self.configured_ceiling = max(0, int(configured_ceiling))
 
@@ -665,7 +678,23 @@ class AdaptivePipelineConcurrency:
             "source_rate_wait_ms": rate_wait_ms,
             "source_failure_pressure": round(failures, 3),
         }
-        return self.current_concurrency
+        result = self.current_concurrency
+        if previous_concurrency is not None and result != previous_concurrency:
+            if previous_concurrency >= 2 and result <= previous_concurrency // 2:
+                logger.info(
+                    "Pipeline concurrency %s->%s: %s",
+                    previous_concurrency,
+                    result,
+                    self.reason,
+                )
+            else:
+                logger.debug(
+                    "Pipeline concurrency %s->%s: %s",
+                    previous_concurrency,
+                    result,
+                    self.reason,
+                )
+        return result
 
     def status(self) -> dict[str, Any]:
         return dict(self._last_status)

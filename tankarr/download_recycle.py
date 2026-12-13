@@ -12,6 +12,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -23,6 +24,8 @@ from typing import Any
 
 from tankarr.archive import _linux_renameat2
 from tankarr.config import Settings
+
+logger = logging.getLogger(__name__)
 
 BIN_NAME = ".tankarr-download-recycle"
 MARKER_NAME = "owner.json"
@@ -295,6 +298,19 @@ def _commit_receipt(directory: int, receipt: dict[str, Any], now: datetime) -> N
 def recycle_payload(
     root: Path, content: Path, job_id: int, *, attempt_key: str | None = None
 ) -> dict[str, Any]:
+    """Retire one detached, exclusively owned download, logging any refusal."""
+    try:
+        return _recycle_payload(root, content, job_id, attempt_key=attempt_key)
+    except DownloadRecycleConflict as exc:
+        logger.warning(
+            "Recycle move refused for job %s at %s: %s", job_id, content, exc
+        )
+        raise
+
+
+def _recycle_payload(
+    root: Path, content: Path, job_id: int, *, attempt_key: str | None = None
+) -> dict[str, Any]:
     """Retire one detached, exclusively owned download, or resume its receipt.
 
     A retry never captures a newly created payload at the original pathname.
@@ -534,4 +550,10 @@ def purge_download_recycle(
             continue
         except (OSError, ValueError) as exc:
             result["errors"].append(f"{configured}: {type(exc).__name__}: {exc}")
+    logger.info(
+        "Recycle purge: purged=%s files_deleted=%s errors=%s",
+        result["purged"],
+        result["files_deleted"],
+        len(result["errors"]),
+    )
     return result

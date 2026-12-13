@@ -24,6 +24,7 @@ from tankarr.providers.base import (
     ProviderUnavailableError,
 )
 from tankarr.providers.suwayomi import StaleSuwayomiIdentity
+from tankarr.redaction import redact_secrets
 from tankarr.source_circuit import http_overload, source_gate_key
 from tankarr.source_ranking import official_hosts, release_host
 
@@ -365,6 +366,12 @@ class ReleaseSourceManager:
                 self.database.note_release_source_attempt(
                     manga_id, provider_name, str(mapping["provider_manga_id"])
                 )
+                logger.info(
+                    "Source %s for %s in cooldown until %s (circuit open); skipping fetch",
+                    gate_key,
+                    manga_id,
+                    retry_at,
+                )
                 statuses.append(
                     {
                         "provider": provider_name,
@@ -461,6 +468,13 @@ class ReleaseSourceManager:
                     str(mapping["provider_manga_id"]),
                     error=f"Chapter list refused: {refusal}",
                 )
+                logger.warning(
+                    "Refused chapter list from %s on %s for %s: %s",
+                    gate_key,
+                    manga_id,
+                    mapping["provider_manga_id"],
+                    refusal,
+                )
                 return (
                     {
                         "provider": provider_name,
@@ -528,6 +542,13 @@ class ReleaseSourceManager:
                     gate_key, error=type(exc).__name__, detail=str(exc)
                 )
             message = f"{type(exc).__name__}: {exc}"[:1000]
+            logger.warning(
+                "Source fetch failed for %s mapping %s on %s: %s",
+                gate_key,
+                mapping["provider_manga_id"],
+                manga_id,
+                redact_secrets(message),
+            )
             self.database.record_release_source_result(
                 manga_id,
                 provider_name,
@@ -892,6 +913,12 @@ class ReleaseSourceManager:
             if (provider.name, provider_manga_id) in rejected:
                 # Unmapped by the operator or refused before: discovery does
                 # not get to undo that on the next pass.
+                logger.debug(
+                    "Candidate %s on %s already rejected by operator: %s",
+                    provider_manga_id,
+                    provider.name,
+                    rejected[(provider.name, provider_manga_id)],
+                )
                 diagnostics.append(
                     {
                         "provider": provider.name,
@@ -1159,6 +1186,14 @@ class ReleaseSourceManager:
                         else None
                     )
                 ),
+            )
+            logger.info(
+                "Queued match review for %s on %s: confidence=%.2f reason=%s (decided=%s)",
+                candidate.get("id"),
+                provider_name,
+                confidence,
+                reason,
+                bool(decided),
             )
         except Exception:  # noqa: BLE001 - reviews are best effort
             logger.debug(

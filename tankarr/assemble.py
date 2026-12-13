@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -39,6 +40,8 @@ from tankarr.service import (
     UnsafeLibraryPath,
     local_page_content_sha256,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class AssemblyConflict(ValueError):
@@ -168,12 +171,22 @@ class BookAssembler:
         exact = chapters_by_volume(entries)
         required = sorted(exact.get(label, ()), key=Decimal)
         if not required:
+            logger.info(
+                "Assembly of %s vol %s refused: no exact chapter-to-book map",
+                manga_id,
+                volume,
+            )
             raise AssemblyConflict("An exact chapter-to-book map is required")
         if any(
             set(required) & chapters
             for other_volume, chapters in exact.items()
             if other_volume != label
         ):
+            logger.info(
+                "Assembly of %s vol %s refused: a chapter is mapped to more than one book",
+                manga_id,
+                volume,
+            )
             raise AssemblyConflict(
                 "The exact map assigns a chapter to more than one book"
             )
@@ -186,6 +199,9 @@ class BookAssembler:
             if str(release.get("release_unit") or "chapter") == "volume"
             or release.get("source_chapter") is None
         ):
+            logger.info(
+                "Assembly of %s vol %s refused: volume already owned", manga_id, volume
+            )
             raise AssemblyConflict("This volume is already owned")
         root = self.service._library_root()
         selected = []
@@ -258,9 +274,20 @@ class BookAssembler:
             message = "Every mapped chapter must have a usable file on disk"
             if problems:
                 message += ". " + "; ".join(problems)
+            logger.info(
+                "Assembly of %s vol %s refused: missing chapter files (%s)",
+                manga_id,
+                volume,
+                ", ".join(missing),
+            )
             raise AssemblyConflict(message, missing_chapters=missing)
         paths = [Path(item["file"]["path"]) for item in selected]
         if len(set(paths)) != len(paths):
+            logger.info(
+                "Assembly of %s vol %s refused: several mapped chapters share one file",
+                manga_id,
+                volume,
+            )
             raise AssemblyConflict("Several mapped chapters refer to the same file")
         self.service._assert_library_paths_not_shared(
             manga_id, {str(item["release"]["id"]) for item in selected}, paths
@@ -404,6 +431,10 @@ class BookAssembler:
                 snapshot = _file_snapshot(path, root)
                 expected = self.service._expected_library_digest(release)
                 if expected and not hmac.compare_digest(expected, snapshot["sha256"]):
+                    logger.warning(
+                        "Chapter file for release %s differs from its hash ledger; skipped",
+                        release.get("id"),
+                    )
                     raise AssemblyConflict(
                         "The chapter file differs from its hash ledger"
                     )
@@ -494,6 +525,11 @@ class BookAssembler:
             while chunk := reader.read(1024 * 1024):
                 size += len(chunk)
                 if size > maximum:
+                    logger.warning(
+                        "Prepared book rejected for %s vol %s: exceeds the source size budget",
+                        plan["manga"]["id"],
+                        plan["volume"],
+                    )
                     raise AssemblyConflict(
                         "Prepared book exceeds the source size budget"
                     )
@@ -526,6 +562,11 @@ class BookAssembler:
         actual = hashlib.sha256(LOCAL_CONTENT_FINGERPRINT_VERSION)
         with zipfile.ZipFile(destination) as archive:
             if archive.namelist() != ["ComicInfo.xml", *names]:
+                logger.warning(
+                    "Prepared book rejected for %s vol %s: page order differs from the sources",
+                    plan["manga"]["id"],
+                    plan["volume"],
+                )
                 raise AssemblyConflict(
                     "Prepared book pages differ from the source order"
                 )
@@ -555,6 +596,11 @@ class BookAssembler:
         if len(names) != manifest["pages"] or not hmac.compare_digest(
             expected.hexdigest(), actual.hexdigest()
         ):
+            logger.warning(
+                "Prepared book rejected for %s vol %s: content fingerprint mismatch",
+                plan["manga"]["id"],
+                plan["volume"],
+            )
             raise AssemblyConflict(
                 "Prepared book does not contain exactly the source pages"
             )
@@ -623,6 +669,11 @@ class BookAssembler:
         with self.database.write_snapshot():
             current = self._plan(plan["manga"]["id"], plan["volume"])
             if not hmac.compare_digest(self._confirmation(current), confirmation):
+                logger.warning(
+                    "Assembly confirmation mismatch for %s vol %s; aborting publish",
+                    plan["manga"]["id"],
+                    plan["volume"],
+                )
                 raise AssemblyConflict(
                     "Series or files changed. Preview and confirm again"
                 )

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -22,6 +23,8 @@ from tankarr.database import Database, utc_now
 from tankarr.models import BookVerificationRequest
 from tankarr.series_unit import is_volume_release
 from tankarr.service import RecoveryBlocked, TankarrService
+
+logger = logging.getLogger(__name__)
 
 
 class VerificationConflict(ValueError):
@@ -121,6 +124,11 @@ class VerifiedBooks:
                 "This book has no content digest, so nothing can be bound to it"
             )
         if not hmac.compare_digest(digest, request.content_sha256):
+            logger.info(
+                "Book verification refused for %s vol %s: content digest mismatch",
+                manga_id,
+                wanted,
+            )
             raise VerificationConflict(
                 "The book's content is not the one that was checked; "
                 f"its current digest is {digest}"
@@ -132,6 +140,11 @@ class VerifiedBooks:
             raise ValueError("A chapter is listed twice")
         listed = mapped.get(wanted or "", set())
         if listed != set(labels):
+            logger.info(
+                "Book verification refused for %s vol %s: chapter map lists different chapters",
+                manga_id,
+                wanted,
+            )
             raise VerificationConflict(
                 f"The chapter map lists {', '.join(_sorted_labels(listed)) or 'nothing'} "
                 f"for volume {wanted}, not the proven chapters; "

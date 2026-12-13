@@ -10,12 +10,15 @@ alone.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from tankarr import USER_AGENT
 from tankarr.config import Settings
 from tankarr.metadata.base import MetadataSource, clean_text
 from tankarr.providers.base import ProviderHTTP
+
+logger = logging.getLogger(__name__)
 
 API_URL = "https://kitsu.io/api/edge/manga"
 
@@ -128,6 +131,7 @@ class KitsuMetadataSource(MetadataSource):
         response = await self.api.request("GET", f"{API_URL}/{token}")
         payload = response.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            logger.warning("%s returned no manga resource for %s", self.label, token)
             raise RuntimeError("Kitsu returned no manga resource")
         return normalize_kitsu_manga(payload)
 
