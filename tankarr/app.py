@@ -414,6 +414,7 @@ def require_volume_number(volume: str) -> str:
 
     text = str(volume or "").strip()
     if len(text) > 16 or not _ascii_decimal(text):
+        logger.debug("Volume parameter rejected 400: %s", redact_secrets(text[:64]))
         raise HTTPException(
             status_code=400,
             detail="Volume must be a number of at most 16 characters",
@@ -446,6 +447,7 @@ async def read_artwork_upload(request: Request) -> bytes:
     if content_type and not (
         content_type.startswith("image/") or content_type == "application/octet-stream"
     ):
+        logger.debug("Artwork upload rejected 415: content-type %s", content_type)
         raise HTTPException(
             status_code=415,
             detail="Upload a JPEG, PNG, WebP, GIF, or AVIF image",
@@ -454,6 +456,11 @@ async def read_artwork_upload(request: Request) -> bytes:
     if content_length:
         try:
             if int(content_length) > MAX_ARTWORK_BYTES:
+                logger.debug(
+                    "Artwork upload rejected 413: content-length %s exceeds %s bytes",
+                    content_length,
+                    MAX_ARTWORK_BYTES,
+                )
                 raise HTTPException(
                     status_code=413,
                     detail="Cover image exceeds the 20 MiB safety limit",
@@ -463,6 +470,10 @@ async def read_artwork_upload(request: Request) -> bytes:
     content = bytearray()
     async for chunk in request.stream():
         if len(content) + len(chunk) > MAX_ARTWORK_BYTES:
+            logger.debug(
+                "Artwork upload rejected 413: body exceeded %s bytes",
+                MAX_ARTWORK_BYTES,
+            )
             raise HTTPException(
                 status_code=413,
                 detail="Cover image exceeds the 20 MiB safety limit",
@@ -473,6 +484,19 @@ async def read_artwork_upload(request: Request) -> bytes:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    logger.info(
+        "Tankarr %s starting: host=%s port=%s data_dir=%s log_level=%s "
+        "auth_method=%s auth_required=%s restored_safe_mode=%s suwayomi_mode=%s",
+        __version__,
+        settings.host,
+        settings.port,
+        settings.data_dir,
+        settings.log_level,
+        settings.auth_method,
+        settings.auth_required,
+        settings.restored_safe_mode,
+        settings.suwayomi_mode,
+    )
     settings.ensure_directories()
     # Two workers for the default executor. A larger pool keeps a glibc
     # arena per thread after the first library render, which is idle RAM on
@@ -868,6 +892,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result["challenged_sources"] = challenged_sources()
         except Exception as exc:  # noqa: BLE001 - maintenance is best effort
             result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            logger.warning(
+                "Managed Suwayomi maintenance failed: %s",
+                redact_secrets(result["error"]),
+            )
+        server = result.get("server") if isinstance(result.get("server"), dict) else {}
+        logger.info(
+            "Suwayomi maintenance: update_available=%s applied=%s held=%s "
+            "deferred=%s extensions=%s",
+            bool(server.get("update_available")),
+            "updated_to" in server,
+            "held" in server,
+            "deferred" in server,
+            result.get("extensions_updated"),
+        )
         suwayomi_maintenance["last_run_at"] = datetime.now(UTC).isoformat(
             timespec="seconds"
         )
@@ -909,20 +947,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def _compact_managed_suwayomi_catalogue() -> dict[str, Any]:
         if not settings.suwayomi_catalogue_compact or not settings.suwayomi_managed:
+            logger.debug("Suwayomi catalogue compact skipped: disabled")
             return {"skipped": "disabled"}
         path = suwayomi_runtime.database_path
         if not path.is_file():
+            logger.debug("Suwayomi catalogue compact skipped: no database")
             return {"skipped": "no database"}
         size = path.stat().st_size
         stored = database.get_setting(COMPACT_SETTING)
         previous = int(stored) if stored and stored.isdigit() else None
         if not compact_due(size, previous):
+            logger.debug("Suwayomi catalogue compact skipped: not due")
             return {"skipped": "not due", "bytes": size}
         busy = suwayomi_work_busy()
         if busy:
+            logger.debug("Suwayomi catalogue compact deferred: %s", busy)
             return {"deferred": busy, "bytes": size}
         installed = suwayomi_runtime.installed()
         if not installed:
+            logger.debug("Suwayomi catalogue compact skipped: not installed")
             return {"skipped": "not installed"}
         _pass_budget, _round_timeout, compact_timeout = catalogue_limits(size)
 
@@ -963,6 +1006,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         ):
             # Leave the stored timestamp alone: this was not a new pass.
+            logger.debug("Suwayomi catalogue cleanup skipped: recent")
             return {"skipped": "recent"}
         if not settings.suwayomi_catalogue_cleanup_enabled:
             result: dict[str, Any] = {"skipped": "disabled"}
@@ -1018,6 +1062,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     except Exception as exc:  # noqa: BLE001 - leave the server running
                         logger.warning("Suwayomi catalogue cleanup failed: %s", exc)
                         result = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+        if result.get("skipped") or result.get("deferred"):
+            logger.debug(
+                "Suwayomi catalogue cleanup %s: %s",
+                "deferred" if result.get("deferred") else "skipped",
+                result.get("deferred") or result.get("skipped"),
+            )
         suwayomi_maintenance["catalogue"] = {
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "result": result,
@@ -1215,8 +1265,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             async with suwayomi_runtime.retain(automatic=True):
                 await _refresh_installed_sources_now(now)
-        except Exception:  # noqa: BLE001 - keep the previous snapshot
-            pass
+        except Exception as exc:  # noqa: BLE001 - keep the previous snapshot
+            logger.warning(
+                "Installed-source refresh failed, keeping previous snapshot: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
         return installed_sources_cache["sources"]
 
     async def _refresh_installed_sources_now(now: float) -> None:
@@ -1254,8 +1308,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for source in installed_sources_cache["sources"]
                 if source.get("obsolete") and source.get("id")
             )
-        except Exception:  # noqa: BLE001 - keep the previous snapshot
-            pass
+        except Exception as exc:  # noqa: BLE001 - keep the previous snapshot
+            logger.warning(
+                "Installed-source refresh failed, keeping previous snapshot: %s: %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
 
     async def ensure_official_extensions(manga_id: str) -> list[str]:
         """Install the free official platforms' extensions for a work."""
@@ -2023,8 +2081,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             language = normalize_language_code(raw or settings.default_language)
         except ValueError as exc:
+            logger.debug("Search language rejected 400: %s", redact_secrets(str(exc)))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if language not in settings.search_language_set:
+            logger.debug(
+                "Search language rejected 400: %s is not an enabled library language",
+                language,
+            )
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -2086,36 +2149,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         while True:
             await asyncio.sleep(60)
             try:
-                await service.retry_pending_komga_reconciliation()
-            except Exception:  # noqa: BLE001 - the durable outbox remains retryable
-                pass
-            if service.komga_periodic_refresh_due():
-                await service.refresh_komga_library(reason="periodic")
-            elif monotonic() >= next_alignment_at:
-                alignment = await service.reconcile_komga_library()
-                if alignment.get("ready") or not alignment.get("configured", True):
-                    alignment_failures = 0
-                    next_alignment_at = monotonic() + ALIGNMENT_INTERVAL_SECONDS
-                else:
-                    # A failed alignment means Komga is still analyzing or
-                    # unreachable. Retrying every minute only re-queues its
-                    # work; back off exponentially (2 min → 30 min).
-                    alignment_failures += 1
-                    next_alignment_at = monotonic() + min(
-                        60.0 * 2**alignment_failures, 1800.0
+                try:
+                    await service.retry_pending_komga_reconciliation()
+                except Exception as exc:  # noqa: BLE001 - the durable outbox remains retryable
+                    logger.debug(
+                        "Komga outbox retry failed: %s", redact_secrets(str(exc))
                     )
-                if (
-                    alignment.get("ready")
-                    and metadata.komga is not None
-                    and metadata.komga_sync_pending()
-                ):
-                    try:
-                        alignment["metadata_sync"] = await metadata.sync_all_to_komga()
-                    except Exception as exc:  # noqa: BLE001 - retry next run
-                        alignment["metadata_sync_error"] = (
-                            f"{type(exc).__name__}: {exc}"[:1000]
+                if service.komga_periodic_refresh_due():
+                    await service.refresh_komga_library(reason="periodic")
+                elif monotonic() >= next_alignment_at:
+                    alignment = await service.reconcile_komga_library()
+                    if alignment.get("ready") or not alignment.get("configured", True):
+                        alignment_failures = 0
+                        next_alignment_at = monotonic() + ALIGNMENT_INTERVAL_SECONDS
+                    else:
+                        # A failed alignment means Komga is still analyzing or
+                        # unreachable. Retrying every minute only re-queues its
+                        # work; back off exponentially (2 min → 30 min).
+                        alignment_failures += 1
+                        backoff = min(60.0 * 2**alignment_failures, 1800.0)
+                        next_alignment_at = monotonic() + backoff
+                        logger.warning(
+                            "Komga alignment not ready (%s); backing off %ss",
+                            redact_secrets(str(alignment.get("error") or "not ready")),
+                            int(backoff),
                         )
-                    service.last_komga_library_alignment = alignment
+                    if (
+                        alignment.get("ready")
+                        and metadata.komga is not None
+                        and metadata.komga_sync_pending()
+                    ):
+                        try:
+                            alignment[
+                                "metadata_sync"
+                            ] = await metadata.sync_all_to_komga()
+                        except Exception as exc:  # noqa: BLE001 - retry next run
+                            alignment["metadata_sync_error"] = (
+                                f"{type(exc).__name__}: {exc}"[:1000]
+                            )
+                            logger.warning(
+                                "Komga metadata sync failed: %s",
+                                redact_secrets(alignment["metadata_sync_error"]),
+                            )
+                        service.last_komga_library_alignment = alignment
+            except Exception as exc:  # noqa: BLE001 - never die in silence
+                logger.error(
+                    "Library maintenance loop iteration failed: %s: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
+                raise
 
     async def author_maintenance_loop() -> None:
         """Refresh one persisted MangaBaka staff page at a time."""
@@ -2155,6 +2238,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
 
         while True:
+            recovery_blocked = True
+            organization_blocked = True
+            blocked_warnings: list[str] = []
             try:
                 try:
                     recovery = await service.recover_file_quarantines()
@@ -2168,6 +2254,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "initializing": True,
                     }
                     service.last_deletion_recovery = recovery
+                    logger.warning(
+                        "Startup deletion recovery failed, recovery_blocked set: %s: %s",
+                        type(exc).__name__,
+                        redact_secrets(str(exc)),
+                    )
+                recovery_blocked = bool(recovery["recovery_blocked"])
+                blocked_warnings = list(recovery.get("warnings") or [])
                 if not recovery["recovery_blocked"]:
                     # Repair release units before deriving destinations.  A
                     # historical chapter classified as a book can otherwise
@@ -2191,6 +2284,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             organization = await service.organize_library(
                                 reconcile_reader=reader_gates_startup
                             )
+                    organization_blocked = bool(organization["organization_blocked"])
+                    blocked_warnings = blocked_warnings + list(
+                        organization.get("warnings") or []
+                    )
                     if not organization["organization_blocked"]:
                         alignment = service.last_komga_library_alignment
                         if reader_gates_startup:
@@ -2222,7 +2319,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             await monitor.start()
                             await metadata.start()
                             await torrents.start()
-                            await importer.resume_pending()
+                            resumed_import = await importer.resume_pending()
                             try:
                                 await run_api_blocking(authors.sync_library)
                             except Exception:  # noqa: BLE001 - maintenance retries it
@@ -2237,9 +2334,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     "Unable to prebuild the Library response",
                                     exc_info=True,
                                 )
+                            logger.info(
+                                "Startup initialization complete: worker (queued=%s), "
+                                "monitor, metadata, torrents, translations started; "
+                                "resumed pending import=%s",
+                                worker.status().get("queued_in_memory"),
+                                resumed_import,
+                            )
                             return
             except Exception:  # noqa: BLE001 - never let startup die in silence
                 logger.exception("Startup initialization failed; retrying in 30s")
+            else:
+                if recovery_blocked or organization_blocked:
+                    logger.warning(
+                        "Startup blocked: recovery_blocked=%s organization_blocked=%s; "
+                        "retrying in 30s (warnings=%s)",
+                        recovery_blocked,
+                        organization_blocked,
+                        blocked_warnings,
+                    )
             await asyncio.sleep(30)
 
     @asynccontextmanager
@@ -2270,6 +2383,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         lifecycle_tasks: list[asyncio.Task] = []
         if settings.restored_safe_mode:
+            logger.warning(
+                "Restored safe mode active: no background automation is running; "
+                "verify storage and configuration before disabling "
+                "TANKARR_RESTORED_SAFE_MODE"
+            )
             service.last_deletion_recovery["warnings"] = [
                 "Restored safe mode: no background automation is running. Verify storage and configuration before restarting with TANKARR_RESTORED_SAFE_MODE=false."
             ]
@@ -2317,8 +2435,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             # Small libraries retain their zero-race startup path.
             await asyncio.wait({initialization_task}, timeout=0.25)
+        logger.info(
+            "Lifespan startup: launching %d background tasks (restored_safe_mode=%s)",
+            len(lifecycle_tasks),
+            settings.restored_safe_mode,
+        )
         yield
         lifecycle_tasks.extend(discovery_tasks)
+        logger.info(
+            "Shutting down: cancelling %d background tasks, stopping "
+            "worker/monitor/translations/torrents/metadata/importer",
+            len(lifecycle_tasks),
+        )
         for task in lifecycle_tasks:
             task.cancel()
         for task in lifecycle_tasks:
@@ -2363,6 +2491,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(AdoptedFileProtected)
     async def adopted_file_protected(_request: Request, exc: AdoptedFileProtected):
         # A managed-file operation reached a book in a read-only library.
+        logger.warning(
+            "Managed-file operation refused on protected book: %s",
+            redact_secrets(str(exc)),
+        )
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     if settings.url_base:
@@ -2405,6 +2537,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/auth/login")
     async def login(request: Request, credentials: LoginRequest):
         if authentication.method != "forms":
+            logger.warning(
+                "Login refused: forms authentication not enabled (auth_method=%s) from %s",
+                authentication.method,
+                client_address(request.scope),
+            )
             raise HTTPException(
                 status_code=409,
                 detail="Forms authentication is not enabled",
@@ -2420,6 +2557,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Local login is disabled")
         wait = authentication.throttle.retry_after(client)
         if wait > 0:
+            logger.warning(
+                "Sign-in throttled (429) for client %s; retry_after=%ss",
+                client,
+                max(1, int(wait + 0.999)),
+            )
             return too_many_attempts(wait)
         if not authentication.credentials_valid(
             credentials.username, credentials.password
@@ -2460,8 +2602,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/auth/logout")
     async def logout(request: Request):
+        username = authentication.status(request.scope).get("username")
         await run_api_blocking(
             authentication.revoke_session, request.cookies.get(SESSION_COOKIE)
+        )
+        logger.info(
+            "User %r signed out from %s",
+            (username or "")[:64],
+            client_address(request.scope),
         )
         response = JSONResponse(
             {"authenticated": False}, headers={"Cache-Control": "no-store"}
@@ -2540,6 +2688,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             await system_ready()
         except HTTPException:
+            logger.debug("Readiness probe answered 503 not_ready")
             return JSONResponse({"status": "not_ready"}, status_code=503)
         return {"status": "ready"}
 
@@ -2547,13 +2696,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def system_ready():
         library = await run_api_blocking(service.library_status)
         if not library["available"]:
+            logger.debug("Not ready: library unavailable: %s", library["reason"])
             raise HTTPException(status_code=503, detail=library["reason"])
         recovery = service.last_deletion_recovery
         if recovery is None:
+            logger.debug("Not ready: deletion recovery has not completed")
             raise HTTPException(
                 status_code=503, detail="Deletion recovery has not completed"
             )
         if recovery is not None and recovery.get("recovery_blocked"):
+            logger.debug(
+                "Not ready: deletion recovery blocked (warnings=%s)",
+                recovery["warnings"],
+            )
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2563,10 +2718,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         organization = service.last_library_organization
         if organization is None:
+            logger.debug("Not ready: library organization has not completed")
             raise HTTPException(
                 status_code=503, detail="Library organization has not completed"
             )
         if organization.get("organization_blocked"):
+            logger.debug(
+                "Not ready: organization blocked (warnings=%s)",
+                organization["warnings"],
+            )
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2578,6 +2738,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if getattr(service.komga, "gates_readiness", True) and (
             alignment is None or not alignment.get("ready")
         ):
+            logger.debug("Not ready: Komga alignment incomplete")
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2586,11 +2747,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             )
         if worker.task is None or worker.task.done():
+            logger.debug("Not ready: worker not started")
             raise HTTPException(
                 status_code=503,
                 detail="Download worker has not completed safe startup",
             )
         if not wanted_cache["startup_ready"]:
+            logger.debug("Not ready: wanted cache not warm")
             raise HTTPException(
                 status_code=503,
                 detail="Wanted cache has not completed startup warming",
