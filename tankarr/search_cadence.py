@@ -15,9 +15,12 @@ for the next pass, so one pass can never saturate a small host.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 LADDER = (
     timedelta(hours=6),
@@ -94,13 +97,22 @@ def after_pass(
 
     current = state or SearchState(manga_id=manga_id)
     attempts = 0 if (found or discovered) else current.attempts + 1
-    return SearchState(
+    new_state = SearchState(
         manga_id=manga_id,
         last_search_at=now,
         next_search_at=now + interval_after(attempts),
         attempts=attempts,
         last_found_at=now if found else current.last_found_at,
     )
+    logger.debug(
+        "Search cadence for %s: attempts=%s next_search_at=%s (found=%s discovered=%s)",
+        manga_id,
+        new_state.attempts,
+        new_state.next_search_at,
+        found,
+        discovered,
+    )
+    return new_state
 
 
 def plan_pass(

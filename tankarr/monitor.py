@@ -27,6 +27,7 @@ from tankarr.monitoring import (
     FUTURE_MONITOR_MODES,
     normalize_monitor_mode,
 )
+from tankarr.redaction import redact_secrets
 from tankarr.series_summary import automatic_updates_paused
 from tankarr.service import (
     PRIMARY_SOURCE_FAILURE_NOTE,
@@ -152,11 +153,17 @@ class ReleaseMonitor:
 
     async def start(self) -> None:
         if not self.settings.monitor_enabled or self.task is not None:
+            if not self.settings.monitor_enabled:
+                logger.warning("Release monitor disabled by settings; not starting")
             return
         self._stop.clear()
         self.task = asyncio.create_task(self._run(), name="tankarr-release-monitor")
         self._wanted_scheduler_task = asyncio.create_task(
             self._run_wanted(), name="tankarr-wanted-scheduler"
+        )
+        logger.info(
+            "Release monitor started (interval=%ss)",
+            self.settings.monitor_interval_seconds,
         )
 
     async def stop(self) -> None:
@@ -182,7 +189,17 @@ class ReleaseMonitor:
     async def _run(self) -> None:
         while True:
             try:
-                await self.run_cycle(include_wanted=False)
+                cycle_started = monotonic()
+                cycle = await self.run_cycle(include_wanted=False)
+                logger.info(
+                    "Monitor cycle finished: checked=%s queued=%s deferred=%s "
+                    "errors=%s in %.1fs",
+                    cycle.get("checked", 0),
+                    cycle.get("queued", 0),
+                    cycle.get("deferred", 0),
+                    len(cycle.get("errors") or []),
+                    monotonic() - cycle_started,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one failed cycle is not a dead monitor
@@ -254,8 +271,14 @@ class ReleaseMonitor:
         due: list[dict[str, Any]] = []
         for row in self.database.list_monitor_candidates():
             if str(row.get("provider") or "").casefold() == "local":
+                logger.debug(
+                    "Series %s skipped this cycle: reason=local", row.get("id")
+                )
                 continue
             if automatic_updates_paused(row):
+                logger.debug(
+                    "Series %s skipped this cycle: reason=paused", row.get("id")
+                )
                 continue
             status = effective_status(row.get("status"), row.get("status_override"))
             mode = str(row.get("monitor_mode") or "none")
@@ -281,6 +304,9 @@ class ReleaseMonitor:
                 and is_due(mapping_at, every, now)
             )
             if not series_due and not mapping_due:
+                logger.debug(
+                    "Series %s skipped this cycle: reason=not due", row.get("id")
+                )
                 continue
             provider = str(row.get("provider") or "").casefold()
             full_refresh = mode in FUTURE_MONITOR_MODES
@@ -564,6 +590,7 @@ class ReleaseMonitor:
 
         current = self._wanted_search_task
         if current is not None and not current.done():
+            logger.debug("Wanted search trigger=%s joined in-flight pass", trigger)
             return dict(await asyncio.shield(current))
 
         task = asyncio.create_task(
@@ -703,6 +730,14 @@ class ReleaseMonitor:
                 now,
                 budget=int(getattr(self.settings, "wanted_search_budget", 0) or 0),
                 force=trigger != "scheduled",
+            )
+            logger.info(
+                "Wanted pass (%s): %s series planned, %s skipped as not due "
+                "(cadence ladder), budget=%s",
+                trigger,
+                len(planned),
+                skipped_not_due,
+                int(getattr(self.settings, "wanted_search_budget", 0) or 0),
             )
             self.wanted_progress = {"processed": 0, "total": len(planned)}
             queued = 0
@@ -1030,6 +1065,13 @@ class ReleaseMonitor:
             (torrents.prowlarr.enabled and torrents.prowlarr.configured)
             or getattr(torrents, "direct_available", False)
         ):
+            logger.debug(
+                "Book offer probe skipped: prowlarr_configured=%s direct_available=%s",
+                torrents is not None
+                and bool(torrents.prowlarr.enabled and torrents.prowlarr.configured),
+                torrents is not None
+                and bool(getattr(torrents, "direct_available", False)),
+            )
             return 0
         probed = 0
         # Resume after the last attempted series, not the first ten on every
@@ -1069,6 +1111,7 @@ class ReleaseMonitor:
             probed += 1
             if probed >= self.BOOK_PROBE_PER_CYCLE:
                 break
+        logger.debug("Book offer probe: probed %s series this pass", probed)
         return probed
 
     async def retire_redundant_chapters(self) -> int:
@@ -1291,20 +1334,34 @@ class ReleaseMonitor:
                     return queued
                 if beyond_chapter_limit(release, frontier):
                     continue
-                if (
-                    self.database.source_retry_at(
-                        source_gate_key(
-                            release.get("provider"),
-                            release.get("source_url"),
-                            release.get("source_name"),
-                        )
+                retry_at = self.database.source_retry_at(
+                    source_gate_key(
+                        release.get("provider"),
+                        release.get("source_url"),
+                        release.get("source_name"),
                     )
-                    > datetime.now(UTC).timestamp()
-                ):
+                )
+                if retry_at > datetime.now(UTC).timestamp():
+                    logger.debug(
+                        "Upgrade candidate %s of %s skipped: source gate open until %s",
+                        release.get("id"),
+                        manga.get("id"),
+                        datetime.fromtimestamp(retry_at, UTC).isoformat(),
+                    )
                     continue
                 if str(release["id"]) in blocked:
+                    logger.debug(
+                        "Upgrade candidate %s of %s skipped: release is blocked",
+                        release.get("id"),
+                        manga.get("id"),
+                    )
                     continue
                 if demoted and set(release_source_keys(release)) & demoted:
+                    logger.debug(
+                        "Upgrade candidate %s of %s skipped: source is demoted",
+                        release.get("id"),
+                        manga.get("id"),
+                    )
                     continue
                 try:
                     job = await self.service.create_manual_download_job(
@@ -1374,14 +1431,25 @@ class ReleaseMonitor:
             slot_key = slot_key_for(row)
             active = active_slots.get(slot_key)
             if active is not None:
+                outcome = PENDING if row.get("queue_status") else QUEUED
+                detail = (
+                    f"already {active['queue_status']}"
+                    if row.get("queue_status")
+                    else str(active.get("source_name") or active.get("provider") or "")
+                )
                 self.database.record_wanted_attempt(
                     manga_id,
                     slot_key,
                     channel=CHANNEL_SOURCES,
-                    outcome=PENDING if row.get("queue_status") else QUEUED,
-                    detail=f"already {active['queue_status']}"
-                    if row.get("queue_status")
-                    else str(active.get("source_name") or active.get("provider") or ""),
+                    outcome=outcome,
+                    detail=detail,
+                )
+                logger.info(
+                    "Wanted slot %s of manga %s: outcome=%s (%s)",
+                    slot_key,
+                    manga_id,
+                    outcome,
+                    redact_secrets(detail),
                 )
                 continue
             if row.get("blocked"):
@@ -1389,12 +1457,26 @@ class ReleaseMonitor:
                 # archive may still hold the book. The slot goes on to those
                 # rungs, so it can reach "not obtainable" instead of sitting
                 # at "blocked" forever (measured live on four chapters).
+                block_reason = str(row.get("block_reason") or "release blocked")
                 self.database.record_wanted_attempt(
                     manga_id,
                     slot_key,
                     channel=CHANNEL_SOURCES,
                     outcome="blocked",
-                    detail=str(row.get("block_reason") or "release blocked"),
+                    detail=block_reason,
+                )
+                logger.info(
+                    "Wanted slot %s of manga %s: outcome=%s (%s)",
+                    slot_key,
+                    manga_id,
+                    "blocked",
+                    redact_secrets(block_reason),
+                )
+                logger.warning(
+                    "Wanted slot %s of manga %s blocked: every source copy refused: %s",
+                    slot_key,
+                    manga_id,
+                    redact_secrets(block_reason),
                 )
                 if row.get("chapter"):
                     chapter_slots.append(row)
@@ -1413,6 +1495,13 @@ class ReleaseMonitor:
                         outcome=NOT_OFFERED,
                         detail="no configured download provider serves this release",
                     )
+                    logger.info(
+                        "Wanted slot %s of manga %s: outcome=%s (%s)",
+                        slot_key,
+                        manga_id,
+                        NOT_OFFERED,
+                        "no configured download provider serves this release",
+                    )
                     if row.get("chapter"):
                         chapter_slots.append(row)
                     elif row.get("volume"):
@@ -1425,6 +1514,13 @@ class ReleaseMonitor:
                     outcome=UNAVAILABLE,
                     detail="source release could not be queued",
                 )
+                logger.info(
+                    "Wanted slot %s of manga %s: outcome=%s (%s)",
+                    slot_key,
+                    manga_id,
+                    UNAVAILABLE,
+                    "source release could not be queued",
+                )
                 if row.get("chapter"):
                     chapter_slots.append(row)
                 elif row.get("volume"):
@@ -1436,6 +1532,13 @@ class ReleaseMonitor:
                 channel=CHANNEL_SOURCES,
                 outcome=NOT_OFFERED,
                 detail="no mapped source and no installed extension lists it",
+            )
+            logger.info(
+                "Wanted slot %s of manga %s: outcome=%s (%s)",
+                slot_key,
+                manga_id,
+                NOT_OFFERED,
+                "no mapped source and no installed extension lists it",
             )
             if row.get("chapter"):
                 chapter_slots.append(row)
@@ -1476,6 +1579,12 @@ class ReleaseMonitor:
                         outcome=UNAVAILABLE,
                         detail=reason,
                     )
+            logger.warning(
+                "Wanted indexer rung unavailable for %s slot(s) of %s: %s",
+                len(chapter_slots),
+                manga_id,
+                reason,
+            )
             return {"grabbed": 0, "searched": 0}
 
         # Slots nobody has asked the indexers about come first, so a backlog
@@ -1797,6 +1906,14 @@ class ReleaseMonitor:
                     outcome=GRABBED,
                     detail=str(chosen.get("title") or "")[:200],
                 )
+                logger.debug(
+                    "Chapter slot %s of %s: indexer outcome=%s detail=%s grabbed=%s",
+                    slot_key,
+                    manga_id,
+                    GRABBED,
+                    redact_secrets(str(chosen.get("title") or "")[:200]),
+                    True,
+                )
                 return {"grabbed": 1}
             except Exception as exc:  # noqa: BLE001 - the book rung still runs
                 self.database.record_wanted_attempt(
@@ -1844,6 +1961,14 @@ class ReleaseMonitor:
                 outcome=outcome,
                 detail=detail,
             )
+            logger.debug(
+                "Chapter slot %s of %s: indexer outcome=%s detail=%s grabbed=%s",
+                slot_key,
+                manga_id,
+                outcome,
+                redact_secrets(detail),
+                bool(newly_grabbed),
+            )
             return {"grabbed": newly_grabbed}
         owned = {
             int(float(str(release["volume"])))
@@ -1862,6 +1987,14 @@ class ReleaseMonitor:
                 channel=CHANNEL_INDEXER_BOOK,
                 outcome=NOT_OFFERED,
                 detail=f"book {volumes[0]} is already in the library",
+            )
+            logger.debug(
+                "Chapter slot %s of %s: indexer outcome=%s detail=%s grabbed=%s",
+                slot_key,
+                manga_id,
+                NOT_OFFERED,
+                f"book {volumes[0]} is already in the library",
+                False,
             )
             return {"grabbed": 0}
         try:
@@ -1900,6 +2033,14 @@ class ReleaseMonitor:
                 outcome=ERROR,
                 detail=f"{type(exc).__name__}: {exc}"[:200],
             )
+            logger.debug(
+                "Chapter slot %s of %s: indexer outcome=%s detail=%s grabbed=%s",
+                slot_key,
+                manga_id,
+                ERROR,
+                redact_secrets(f"{type(exc).__name__}: {exc}"[:200]),
+                False,
+            )
             return {"grabbed": 0}
         outcome, detail = book_hunt_outcome(hunted, volumes=wanted_books)
         self.database.record_wanted_attempt(
@@ -1908,6 +2049,14 @@ class ReleaseMonitor:
             channel=CHANNEL_INDEXER_BOOK,
             outcome=outcome,
             detail=detail,
+        )
+        logger.debug(
+            "Chapter slot %s of %s: indexer outcome=%s detail=%s grabbed=%s",
+            slot_key,
+            manga_id,
+            outcome,
+            redact_secrets(detail),
+            bool(newly_grabbed),
         )
         return {"grabbed": newly_grabbed}
 
