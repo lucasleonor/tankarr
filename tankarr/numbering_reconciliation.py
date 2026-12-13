@@ -7,6 +7,7 @@ sequences. Ambiguous rows stay visible but cannot extend the canonical sequence.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
@@ -19,6 +20,8 @@ from tankarr.source_numbering import (
     is_special_title,
     title_number,
 )
+
+logger = logging.getLogger(__name__)
 
 NUMBERING_VERSION = 8
 MIN_CONTENT_ANCHORS = 10
@@ -158,6 +161,10 @@ def _protect_owned_numbering_collisions(
                 "owned_releases": sorted(str(owner["id"]) for owner in collisions),
             },
         )
+        logger.info(
+            "Release %s demoted to pending_evidence: owned_numbering_collision",
+            release["id"],
+        )
 
 
 def _quarantine_ambiguous_tails(
@@ -247,6 +254,10 @@ def _quarantine_ambiguous_tails(
                 "reason": "known_source_numbering_conflict",
                 "owned_reference": owned_head,
             },
+        )
+        logger.info(
+            "Release %s demoted to pending_evidence: known_source_numbering_conflict",
+            release["id"],
         )
 
 

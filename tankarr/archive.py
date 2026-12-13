@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import logging
 import os
 import shutil
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from tankarr.comicinfo import build_comic_info
+
+logger = logging.getLogger(__name__)
 
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
 MAX_COMIC_INFO_BYTES = 2 * 1024**2
@@ -66,15 +69,24 @@ def validate_cbz(path: Path) -> dict[str, Any]:
             item.filename == "ComicInfo.xml" and item.file_size > MAX_COMIC_INFO_BYTES
             for item in archive.infolist()
         ):
+            logger.warning(
+                "CBZ validation failed for %s: ComicInfo.xml exceeds the 2 MiB metadata limit",
+                path,
+            )
             raise ValueError("ComicInfo.xml exceeds the 2 MiB metadata limit")
         bad = archive.testzip()
         if bad:
+            logger.warning("CBZ validation failed for %s: corrupt member %s", path, bad)
             raise ValueError(f"Corrupt CBZ member: {bad}")
         names = archive.namelist()
         images = [name for name in names if Path(name).suffix.lower() in IMAGE_SUFFIXES]
         if not images:
+            logger.warning(
+                "CBZ validation failed for %s: no supported image pages", path
+            )
             raise ValueError("CBZ contains no supported image pages")
         if "ComicInfo.xml" not in names:
+            logger.warning("CBZ validation failed for %s: no ComicInfo.xml", path)
             raise ValueError("CBZ has no ComicInfo.xml")
     return {
         "page_count": len(images),
@@ -184,14 +196,19 @@ def install_atomically(
         raise ValueError("Expected archive SHA-256 is invalid")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink():
+        logger.warning("Import refused: destination is a symlink: %s", destination)
         raise FileExistsError(f"Refusing to replace a library symlink: {destination}")
     if destination.exists():
         source_sha256 = sha256(source)
         if expected_sha256 is not None and source_sha256 != expected_sha256:
+            logger.warning("Import refused: source hash mismatch: %s", destination)
             raise ValueError("Staging file changed before publication")
         if source_sha256 == sha256(destination):
             _ensure_import_directory_durable(destination)
             return destination
+        logger.warning(
+            "Import refused: destination is a different existing file: %s", destination
+        )
         raise FileExistsError(
             f"Refusing to overwrite a different library file: {destination}"
         )
@@ -206,8 +223,10 @@ def install_atomically(
             os.fsync(target_handle.fileno())
         source_sha256 = source_digest.hexdigest()
         if expected_sha256 is not None and source_sha256 != expected_sha256:
+            logger.warning("Import refused: source hash mismatch: %s", destination)
             raise ValueError("Staging file changed before publication")
         if source_sha256 != sha256(partial):
+            logger.warning("Import refused: source hash mismatch: %s", destination)
             raise ValueError("Imported CBZ hash does not match staging file")
         try:
             publish_without_overwrite(partial, destination)
@@ -215,6 +234,15 @@ def install_atomically(
             # Another importer or reader may create the destination while the
             # staging file is copied. Reuse identical bytes, never clobber it.
             if destination.is_symlink() or source_sha256 != sha256(destination):
+                if destination.is_symlink():
+                    logger.warning(
+                        "Import refused: destination is a symlink: %s", destination
+                    )
+                else:
+                    logger.warning(
+                        "Import refused: destination is a different existing file: %s",
+                        destination,
+                    )
                 raise FileExistsError(
                     f"Refusing to overwrite a different library file: {destination}"
                 ) from exc
