@@ -271,6 +271,11 @@ class TranslationAcquisition:
             self.manager.service.assert_mutations_allowed()
             kind = classify_release(title=release["title"], language=language)
             if kind.kind not in {"volume", "pack"}:
+                logger.debug(
+                    "Translation hunt skipped candidate %s: kind=%s",
+                    str(release.get("id") or ""),
+                    kind.kind,
+                )
                 continue
             volumes = kind.volumes if kind.kind == "pack" else (kind.volume,)
             selected = {
@@ -285,6 +290,11 @@ class TranslationAcquisition:
                 release.get("protocol", "torrent") == "torrent"
                 and int(release.get("seeders") or 0) <= 0
             ):
+                logger.debug(
+                    "Translation hunt skipped candidate %s: seeders=%s",
+                    str(release.get("id") or ""),
+                    int(release.get("seeders") or 0),
+                )
                 continue
             request = {
                 "source_language": language,
