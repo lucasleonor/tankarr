@@ -1201,6 +1201,40 @@ async def test_contents_lists_files_of_a_payload_retired_to_the_recycle_bin(
         await manager.contents(gone["id"])
 
 
+def test_torrent_contents_endpoint_returns_409_when_a_release_has_no_comic_archives(
+    tmp_path: Path,
+):
+    """GET /api/torrents/{id}/contents on a release whose content holds only
+    .epub files (no comic archive) is a 409 carrying the refusal detail, not
+    a 500: scan_torrent_content raises TorrentImportAmbiguous and the endpoint
+    maps it like the other refusal errors, so the UI renders the detail in
+    'The file list could not be loaded'."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        library_dir=tmp_path / "library",
+        monitor_enabled=False,
+        metadata_enabled=False,
+    )
+    provision_library_identity(settings)
+    database = Database(settings.database_path)
+    database.initialize()
+    seed(database)
+    content = tmp_path / "download"
+    content.mkdir()
+    (content / "The Legend of Kamui v01.epub").write_bytes(b"epub bytes")
+    (content / "The Legend of Kamui v02.epub").write_bytes(b"epub bytes")
+    job = database.create_torrent_download("kamui", release())
+    database.update_torrent_download(
+        job["id"], status="completed", content_path=str(content)
+    )
+
+    with TestClient(create_app(settings)) as client:
+        response = client.get(f"/api/torrents/{job['id']}/contents")
+
+    assert response.status_code == 409, response.text
+    assert "No comic archives found" in response.json()["detail"]
+
+
 @pytest.mark.asyncio
 async def test_a_multi_book_release_reports_each_book_as_it_lands(tmp_path: Path):
     """A ten-volume pack runs for minutes; one opaque bar cannot say how many

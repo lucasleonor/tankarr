@@ -77,7 +77,11 @@ from tankarr.database import (
     ReleaseSourceOwned,
 )
 from tankarr.http import async_client
-from tankarr.importer import LanguageReviewRequired, LibraryImporter
+from tankarr.importer import (
+    LanguageReviewRequired,
+    LibraryImporter,
+    TorrentImportAmbiguous,
+)
 from tankarr.internet_archive import InternetArchiveClient
 from tankarr.komga import KomgaClient
 from tankarr.languages import normalize_language_code
@@ -4998,7 +5002,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=404, detail="Torrent job not found"
             ) from exc
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, FileNotFoundError, TorrentImportAmbiguous) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.delete("/api/torrents/{download_id}")
